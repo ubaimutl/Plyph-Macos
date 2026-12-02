@@ -2,11 +2,6 @@ import AppKit
 import Carbon.HIToolbox
 import Foundation
 
-/// Registers and unregisters the global shortcuts (Correct, Rewrite, Open
-/// actions) with Carbon's `RegisterEventHotKey`, re-registering automatically
-/// when the user changes them in settings. Shortcuts are not hardcoded: any
-/// combination can be recorded in Settings › Shortcuts, and none are set by
-/// default (matching the GNOME extension).
 final class HotkeyManager {
     static let shared = HotkeyManager()
 
@@ -14,6 +9,7 @@ final class HotkeyManager {
         case correct = 1
         case rewrite = 2
         case actions = 3
+        case ask = 4
     }
 
     var onHotKey: ((Identifier) -> Void)?
@@ -24,15 +20,19 @@ final class HotkeyManager {
 
     private init() {}
 
-    /// Installs the Carbon handler once and (re)registers the current shortcuts.
     func refresh() {
         installHandlerIfNeeded()
         unregisterAll()
 
         let settings = SettingsStore.shared
+        register(combo: settings.askShortcut, id: .ask)
         register(combo: settings.correctShortcut, id: .correct)
         register(combo: settings.rewriteShortcut, id: .rewrite)
         register(combo: settings.actionsShortcut, id: .actions)
+    }
+
+    func isRegistered(_ id: Identifier) -> Bool {
+        registered[id] != nil
     }
 
     private func register(combo: HotKeyCombo, id: Identifier) {

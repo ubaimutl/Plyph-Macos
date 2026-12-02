@@ -1,7 +1,5 @@
 import AppKit
 
-/// Application delegate. Plyph normally lives only in the menu bar and
-/// uses the explicit AppKit entry point from main.swift.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     static var shared: AppDelegate?
 
@@ -17,20 +15,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Self.shared = self
         guard !Self.isRunningTests else { return }
 
-        // No Dock icon during normal menu-bar operation. Regular windows such
-        // as Settings temporarily switch the app to .regular while visible.
         NSApp.setActivationPolicy(.accessory)
+        SettingsStore.shared.applyAppAppearance()
 
-        // Reuse the canonical Plyph artwork instead of the generated
-        // placeholder icon from the original macOS port. This is the image the
-        // Dock shows whenever a regular Plyph window is open.
         if let appIcon = NSImage(named: "AppBrandIcon") {
             NSApp.applicationIconImage = appIcon
         }
 
-        // A menu-bar icon should occupy one normal square slot. Using
-        // variableLength with a large vector asset can make AppKit reserve the
-        // vector's intrinsic width and push the item out of the visible bar.
         let statusItem = NSStatusBar.system.statusItem(
             withLength: NSStatusItem.squareLength)
         statusItem.isVisible = true
@@ -47,6 +38,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         HotkeyManager.shared.onHotKey = { [weak self] identifier in
             guard let self else { return }
             switch identifier {
+            case .ask:
+                Task { await self.runner?.runAsk() }
             case .correct:
                 Task { await self.runner?.run(mode: .correct) }
             case .rewrite:
@@ -58,28 +51,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         observeShortcutChanges()
 
-        runner?.undoController.onStateChange = {
-            // Menu items refresh each time the menu opens.
-        }
+        runner?.undoController.onStateChange = {}
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
             _ = AXAccess.promptIfNeeded()
-            // Start the optional selection dot if the setting is already on.
             self.applySelectionDotSetting()
         }
     }
 
     @MainActor func applySelectionDotSetting() {
         if SettingsStore.shared.selectionDotEnabled {
+            SelectionDotController.shared.shouldSuppressToolbar = { [weak self] in
+                guard let self else { return false }
+                return self.runner?.hasActiveOverlay == true
+                    || ActionPaletteController.shared.isOpen
+            }
             SelectionDotController.shared.start(
-                onAction: { [weak self] reference, targetApp in
-                    self?.runner?.run(action: reference, targetApp: targetApp)
+                onAction: { [weak self] reference, targetApp, anchor, selectionRect in
+                    self?.runner?.run(
+                        action: reference,
+                        targetApp: targetApp,
+                        anchorPoint: anchor,
+                        selectionRect: selectionRect)
                 },
-                onMore: { [weak self] targetApp, context in
+                onMore: { [weak self] targetApp, context, toolbarRect in
                     self?.runner?.openActionPalette(
                         forcePopup: true,
                         targetApp: targetApp,
-                        context: context)
+                        context: context,
+                        anchorToolbarRect: toolbarRect)
                 })
         } else {
             SelectionDotController.shared.stop()
@@ -87,7 +87,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private var shortcutObserver: NSObjectProtocol?
-    private var selectionDotObserver: NSObjectProtocol?
+    private var hotkeyManagerRefreshDebounce: Task<Void, Never>?
 
     private func observeShortcutChanges() {
         guard shortcutObserver == nil else { return }
@@ -107,8 +107,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
     }
-
-    private var hotkeyManagerRefreshDebounce: Task<Void, Never>?
 
     func applicationWillTerminate(_ notification: Notification) {
         runner?.undoController.clear()

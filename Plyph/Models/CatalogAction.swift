@@ -11,7 +11,6 @@ enum CatalogCategory: String, Codable, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
-/// An immutable template decoded from the offline catalog bundled with Plyph.
 struct CatalogAction: Codable, Identifiable, Equatable {
     let id: String
     let name: String
@@ -36,6 +35,7 @@ struct CatalogAction: Codable, Identifiable, Equatable {
             id: id,
             name: name,
             prompt: prompt,
+            icon: icon,
             inputMode: inputMode,
             outputBehavior: outputBehavior,
             visibilityConditions: visibilityConditions,

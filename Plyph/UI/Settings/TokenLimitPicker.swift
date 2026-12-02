@@ -1,7 +1,5 @@
 import SwiftUI
 
-/// Token limit picker with the GNOME presets plus a custom entry:
-/// Input: Auto/2K/4K/8K/16K/32K, Output: Auto/1K/2K/4K/8K/16K.
 struct TokenLimitPicker: View {
     static let inputPresets = [0, 2000, 4000, 8000, 16000, 32000]
     static let outputPresets = [0, 1000, 2000, 4000, 8000, 16000]

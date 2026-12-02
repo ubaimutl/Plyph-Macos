@@ -35,7 +35,6 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(store.variableLanguage, "English")
         XCTAssertEqual(store.variableTone, "professional")
         XCTAssertEqual(store.variableStyle, "clear and concise")
-        // Same values registered into defaults.
         XCTAssertEqual(
             defaults.string(forKey: "prompt-correct"),
             SettingsStore.defaultPromptCorrect)
@@ -58,7 +57,6 @@ final class SettingsStoreTests: XCTestCase {
         store.customActions = [action]
         let saved = defaults.string(forKey: "custom-actions") ?? ""
         XCTAssertTrue(saved.contains("Summarize"))
-        // A new store over the same defaults reads it back.
         let reloaded = SettingsStore(defaults: defaults)
         XCTAssertEqual(reloaded.customActions, [action])
     }

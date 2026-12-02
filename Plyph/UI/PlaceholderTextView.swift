@@ -1,7 +1,5 @@
 import AppKit
 
-/// NSTextView does not provide AppKit's placeholder API, so multiline inputs
-/// use this small native subclass to draw one without inserting fake content.
 final class PlaceholderTextView: NSTextView {
     var placeholderString: String? {
         didSet { needsDisplay = true }

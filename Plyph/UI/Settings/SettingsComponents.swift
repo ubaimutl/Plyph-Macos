@@ -1,6 +1,5 @@
 import SwiftUI
 
-/// Shared page structure for the sidebar-based settings window.
 struct SettingsPage<Content: View>: View {
     let title: String
     let subtitle: String
@@ -18,21 +17,21 @@ struct SettingsPage<Content: View>: View {
 
     var body: some View {
         ScrollView(showsIndicators: true) {
-            VStack(alignment: .leading, spacing: 24) {
-                VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 22) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(title)
                         .font(.system(size: 26, weight: .bold))
                     Text(subtitle)
                         .font(.callout)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
                 content
             }
-            .frame(maxWidth: 760, alignment: .leading)
-            .padding(.horizontal, 32)
-            .padding(.top, 28)
+            .frame(maxWidth: 740, alignment: .leading)
+            .padding(.horizontal, 30)
+            .padding(.top, 24)
             .padding(.bottom, 36)
             .frame(maxWidth: .infinity, alignment: .topLeading)
         }
@@ -56,25 +55,28 @@ struct SettingsSection<Content: View>: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
-                    .font(.headline)
+                    .font(.system(size: 13.5, weight: .semibold))
                 if let subtitle {
                     Text(subtitle)
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
             }
+            .padding(.leading, 2)
 
             content
                 .padding(16)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color(nsColor: .controlBackgroundColor))
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .background(
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .fill(Color(nsColor: .controlBackgroundColor).opacity(0.85))
+                )
                 .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .stroke(Color(nsColor: .separatorColor).opacity(0.45), lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                        .strokeBorder(Color(nsColor: .separatorColor).opacity(0.38), lineWidth: 1)
                 }
         }
     }
@@ -84,14 +86,16 @@ struct SettingsToggleRow: View {
     let title: String
     let subtitle: String
     @Binding var isOn: Bool
+    var disabled: Bool = false
 
     var body: some View {
         HStack(alignment: .center, spacing: 20) {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title)
+                    .foregroundStyle(disabled ? .secondary : .primary)
                 Text(subtitle)
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 16)
@@ -99,6 +103,42 @@ struct SettingsToggleRow: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .controlSize(.small)
+                .disabled(disabled)
+        }
+        .padding(.vertical, 2)
+    }
+}
+
+struct SettingsPickerRow<Content: View>: View {
+    let title: String
+    let subtitle: String?
+    let picker: Content
+
+    init(
+        title: String,
+        subtitle: String? = nil,
+        @ViewBuilder picker: () -> Content
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.picker = picker()
+    }
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                if let subtitle {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 12)
+            picker
+                .labelsHidden()
+                .frame(maxWidth: 220, alignment: .trailing)
         }
         .padding(.vertical, 2)
     }

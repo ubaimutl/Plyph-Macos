@@ -1,13 +1,7 @@
 import Foundation
 import Security
 
-/// Keychain-backed storage for provider API keys/tokens.
-///
-/// GitHub CI artifacts are ad-hoc signed, so macOS can ask for keychain access
-/// again when a new build has a different code hash. Cache successful reads in
-/// memory for the lifetime of the process so one request does not prompt again
-/// on every AI action. Properly signed release builds still use Keychain as the
-/// persistent source of truth.
+// Cache Keychain reads in memory for the process lifetime so ad-hoc signed builds don't re-prompt.
 enum KeychainStore {
     static let service = "dev.ubai.Plyph"
     private static let credentialCache = NSCache<NSString, NSString>()

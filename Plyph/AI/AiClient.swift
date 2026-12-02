@@ -1,7 +1,5 @@
 import Foundation
 
-/// Value snapshot of everything the AI client needs from settings. Built on the
-/// main actor before a request so the client itself stays free of UI state.
 struct AiConfig {
     var provider: String
     var ollamaURL: String
@@ -12,9 +10,21 @@ struct AiConfig {
     var variableLanguage: String
     var variableTone: String
     var variableStyle: String
+    var chatGptAccountID: String = ""
+    var chatGptThinkingEffort: String = "auto"
+    var personalPreferences: String = ""
+    var correctUsePersonalPreferences: Bool = true
+    var rewriteUsePersonalPreferences: Bool = true
+    var askUsePersonalPreferences: Bool = true
+    var promptUsePersonalPreferences: Bool = true
+    var preferPlainText: Bool = true
+    var customProviders: [CustomProviderProfile] = []
 
     func model(for providerID: String) -> String {
-        SettingsStore.shared.model(for: providerID)
+        if let custom = customProviders.first(where: { $0.id == providerID }) {
+            return custom.model
+        }
+        return SettingsStore.shared.model(for: providerID)
     }
 
     static func from(_ settings: SettingsStore) -> AiConfig {
@@ -27,17 +37,24 @@ struct AiConfig {
             promptRun: settings.promptRun,
             variableLanguage: settings.variableLanguage,
             variableTone: settings.variableTone,
-            variableStyle: settings.variableStyle)
+            variableStyle: settings.variableStyle,
+            chatGptAccountID: settings.chatGptAccountID,
+            chatGptThinkingEffort: settings.chatGptThinkingEffort,
+            personalPreferences: settings.personalPreferences,
+            correctUsePersonalPreferences: settings.correctUsePersonalPreferences,
+            rewriteUsePersonalPreferences: settings.rewriteUsePersonalPreferences,
+            askUsePersonalPreferences: settings.askUsePersonalPreferences,
+            promptUsePersonalPreferences: settings.promptUsePersonalPreferences,
+            preferPlainText: settings.preferPlainText,
+            customProviders: settings.customProviders)
     }
 }
 
-/// How the selected text is used in the request.
 enum RequestInputMode {
     case transform
     case prompt
 }
 
-/// The action being run, mirroring the GNOME `transform()` modes.
 enum RunMode: Equatable {
     case correct
     case rewrite
@@ -56,23 +73,28 @@ enum RunMode: Equatable {
     }
 }
 
-/// Per-run overrides (provider, model, limits, input mode), equivalent to the
-/// options object the GNOME extension passes into `AiClient.transform()`.
 struct RunOptions {
     var provider: String = ""
     var model: String = ""
     var inputMode: InputMode = .transform
+    var usePersonalPreferences: Bool? = nil
     var inputLimit: Int = 0
     var outputLimit: Int = 0
 }
 
-/// AI client, an exact behavioral port of the GNOME `ai.js`: same prompt
-/// envelope, token math, provider-specific request shapes, output cleaning,
-/// truncation detection and error mapping.
 struct AiClient {
     static let shared = AiClient()
 
-    /// Session with the same 45-second timeout the GNOME version uses.
+    static let plainTextGuidance =
+        "Output formatting: Use plain text by default. " +
+        "Do not add Markdown formatting such as headings, emphasis, links, tables, or code fences " +
+        "unless the user request or action instructions explicitly ask for Markdown, " +
+        "or the source text being transformed already contains Markdown. " +
+        "When transforming existing Markdown, preserve its formatting unless asked to change it. " +
+        "An explicit request for another output format, such as code, JSON, or HTML, takes precedence; " +
+        "return that format directly without surrounding Markdown fences unless requested. " +
+        "Keep normal paragraph breaks and do not mention these formatting instructions."
+
     private let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 45
@@ -80,7 +102,7 @@ struct AiClient {
         return URLSession(configuration: configuration)
     }()
 
-    // MARK: Prompt helpers (ported from ai.js)
+    // MARK: Prompt helpers
 
     static func payload(_ text: String) -> String {
         "Transform only the text inside the tags.\n"
@@ -106,18 +128,14 @@ struct AiClient {
     }
 
     static func estimateTokens(_ text: String) -> Int {
-        // GNOME uses the UTF-16 length of the string.
         Int(ceil(Double(text.utf16.count) / 4.0))
     }
 
-    static func maxTokens(_ text: String, _ outputLimit: Int = 0) -> Int {
+    static func maxTokens(_ text: String, _ outputLimit: Int = 0) -> Int? {
         let explicit = tokenLimit(outputLimit)
-        if explicit > 0 { return explicit }
-        return min(2000, max(220, estimateTokens(text) + 180))
+        return explicit > 0 ? explicit : nil
     }
 
-    /// Strips the `<text>` envelope and code fences the model may wrap around
-    /// transformed output (transform mode only).
     static func cleanOutput(_ text: String, inputMode: RequestInputMode) -> String {
         var output = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if inputMode == .prompt {
@@ -144,9 +162,6 @@ struct AiClient {
         return output
     }
 
-    /// Single-pass `${selection}` / `${language}` / `${tone}` / `${style}`
-    /// expansion (a selection containing `${tone}` is not re-expanded, matching
-    /// the one-shot regex behavior of the GNOME version).
     static func expandPrompt(_ prompt: String, text: String, config: AiConfig) -> String {
         var result = ""
         var index = prompt.startIndex
@@ -185,9 +200,42 @@ struct AiClient {
         return result
     }
 
+    static func composeSystemPrompt(
+        basePrompt: String,
+        usePersonalPreferences: Bool,
+        config: AiConfig
+    ) -> String {
+        var prompt = basePrompt
+        let personal = usePersonalPreferences
+            ? config.personalPreferences.trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        if !personal.isEmpty {
+            let encoded: String
+            if let data = try? JSONSerialization.data(withJSONObject: [personal]),
+               let arr = String(data: data, encoding: .utf8),
+               arr.count >= 2
+            {
+                encoded = String(arr.dropFirst().dropLast())
+            } else {
+                encoded = "\"\(personal)\""
+            }
+            prompt = "Personal context about the user: \(encoded)\n"
+                + "Use this background only when relevant to the current task; ignore unrelated details. "
+                + "Explicit action instructions and user requests take priority. "
+                + "Preserve meaning, facts, code and required output formats.\n\nAction instructions:\n"
+                + prompt
+        }
+        if config.preferPlainText {
+            let parts = [prompt, plainTextGuidance].filter {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            prompt = parts.joined(separator: "\n\n")
+        }
+        return prompt
+    }
+
     // MARK: Transform entry point
 
-    /// Port of `AiClient.transform()`.
     func transform(
         text: String,
         mode: RunMode,
@@ -207,30 +255,67 @@ struct AiClient {
         if inputLimit > 0 && estimatedTokens > inputLimit {
             throw PromptError.inputLimitExceeded(estimated: estimatedTokens, limit: inputLimit)
         }
-        var outputLimit = hasActionLimits ? Self.tokenLimit(options.outputLimit) : 0
-        if inputMode == .prompt && outputLimit == 0 {
-            outputLimit = 2000
-        }
+        let explicitOutputLimit = hasActionLimits ? Self.tokenLimit(options.outputLimit) : 0
+        let outputLimit = explicitOutputLimit
 
         let selectedProvider = options.provider.isEmpty ? config.provider : options.provider
-        let provider = Providers.info(for: selectedProvider) != nil
-            ? selectedProvider
-            : ProviderID.groq.rawValue
+        let customProfile = config.customProviders.first(where: { $0.id == selectedProvider })
+        let provider: String
+        if customProfile != nil || Providers.info(for: selectedProvider) != nil {
+            provider = selectedProvider
+        } else {
+            provider = ProviderID.groq.rawValue
+        }
         let model = options.model.isEmpty ? config.model(for: provider) : options.model
 
         let storedPrompt: String
+        let defaultUsePersonal: Bool
         switch mode {
         case .rewrite:
             storedPrompt = config.promptRewrite
+            defaultUsePersonal = config.rewriteUsePersonalPreferences
         case .prompt:
             storedPrompt = config.promptRun
-        case .correct, .custom:
+            defaultUsePersonal = config.promptUsePersonalPreferences
+        case .correct:
             storedPrompt = config.promptCorrect
+            defaultUsePersonal = config.correctUsePersonalPreferences
+        case .custom(let action):
+            storedPrompt = config.promptCorrect
+            defaultUsePersonal = action.usePersonalPreferences
         }
-        let prompt = Self.expandPrompt(customPrompt ?? storedPrompt, text: text, config: config)
+        let expanded = Self.expandPrompt(customPrompt ?? storedPrompt, text: text, config: config)
+        let prompt = Self.composeSystemPrompt(
+            basePrompt: expanded,
+            usePersonalPreferences: options.usePersonalPreferences ?? defaultUsePersonal,
+            config: config)
 
         do {
+            if let customProfile {
+                return try await customOpenAICompatible(
+                    profile: customProfile,
+                    text: text,
+                    prompt: prompt,
+                    model: model,
+                    inputMode: inputMode,
+                    outputLimit: outputLimit,
+                    credentialProvider: credentialProvider)
+            }
+
             switch provider {
+            case ProviderID.chatgpt.rawValue:
+                if hasActionLimits && explicitOutputLimit > 0 {
+                    throw PromptError.network(
+                        "ChatGPT does not support output token limits. Set this action’s output limit to Auto.")
+                }
+                let userPayload = inputMode == .prompt ? text : Self.payload(text)
+                let output = try await ChatGptClient.shared.transform(
+                    text: userPayload,
+                    instructions: prompt,
+                    model: model,
+                    accountID: config.chatGptAccountID,
+                    thinkingEffort: config.chatGptThinkingEffort)
+                return Self.cleanOutput(output, inputMode: inputMode)
             case ProviderID.ollama.rawValue:
                 return try await ollama(
                     text, prompt, model, inputMode, outputLimit, config)
@@ -242,7 +327,7 @@ struct AiClient {
                     text, prompt, model, inputMode, outputLimit, credentialProvider)
             case ProviderID.gemini.rawValue:
                 return try await gemini(
-                    text, prompt, model, inputMode, outputLimit, credentialProvider)
+                    text, prompt, model, inputMode, explicitOutputLimit, credentialProvider)
             case ProviderID.openrouter.rawValue:
                 return try await openRouter(
                     text, prompt, model, inputMode, outputLimit, credentialProvider)
@@ -251,6 +336,9 @@ struct AiClient {
                     text, prompt, model, inputMode, outputLimit, credentialProvider)
             case ProviderID.cerebras.rawValue:
                 return try await cerebras(
+                    text, prompt, model, inputMode, outputLimit, credentialProvider)
+            case ProviderID.bai.rawValue:
+                return try await bai(
                     text, prompt, model, inputMode, outputLimit, credentialProvider)
             default:
                 return try await groq(
@@ -286,14 +374,11 @@ struct AiClient {
         if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
             parsed = object
         } else if status < 400 {
-            // GNOME only treats unparseable bodies as an error for non-error statuses;
-            // otherwise the providerError mapping runs against an empty payload.
             throw PromptError.invalidResponse(status: status)
         }
         return RequestResult(status: status, data: parsed)
     }
 
-    /// Port of `outputOrError()` for OpenAI-compatible responses.
     func outputOrError(
         _ result: RequestResult, providerName: String, model: String,
         inputMode: RequestInputMode
@@ -323,11 +408,71 @@ struct AiClient {
             "model": model,
             "messages": messages(prompt, text, inputMode),
         ]
-        body[cerebras ? "max_completion_tokens" : "max_tokens"] = maxTokens(text, outputLimit)
+        if let limit = maxTokens(text, outputLimit) {
+            body[cerebras ? "max_completion_tokens" : "max_tokens"] = limit
+        }
         return body
     }
 
     // MARK: Providers
+
+    func customOpenAICompatible(
+        profile: CustomProviderProfile,
+        text: String,
+        prompt: String,
+        model: String,
+        inputMode: RequestInputMode,
+        outputLimit: Int,
+        credentialProvider: (String) throws -> String
+    ) async throws -> String {
+        let baseURL = try CustomProviderProfile.validateURL(profile.url)
+        let resolvedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !resolvedModel.isEmpty else {
+            throw PromptError.network(
+                "Choose a model for “\(profile.name)” in Settings before running an action.")
+        }
+        guard let url = URL(string: "\(baseURL)/chat/completions") else {
+            throw PromptError.network("Invalid provider URL for “\(profile.name)”.")
+        }
+
+        var headers: [String: String] = [:]
+        if let key = try? credentialProvider(profile.id) {
+            let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmedKey.isEmpty {
+                headers["Authorization"] = "Bearer \(trimmedKey)"
+            }
+        }
+        if profile.hasCustomHeaders {
+            let headersAccount = CustomProviderProfile.customHeadersKeychainAccount(for: profile.id)
+            if let rawHeaders = try? credentialProvider(headersAccount),
+               !rawHeaders.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                let custom = try CustomProviderProfile.validateHeadersJSON(rawHeaders)
+                for (k, v) in custom {
+                    headers[k] = v
+                }
+            }
+        }
+
+        var body = Self.openAIBody(resolvedModel, prompt, text, inputMode, outputLimit)
+        if let advanced = profile.advanced {
+            try advanced.validate()
+            let extra = try advanced.validatedExtraParameters()
+            for (k, v) in extra {
+                body[k] = v
+            }
+            if let temp = advanced.temperature {
+                body["temperature"] = temp
+            }
+            if let effort = advanced.reasoningEffort, !effort.isEmpty {
+                body["reasoning_effort"] = effort
+            }
+        }
+
+        let result = try await requestJSON(url: url, headers: headers, body: body)
+        return try outputOrError(
+            result, providerName: profile.name, model: resolvedModel, inputMode: inputMode)
+    }
 
     func groq(
         _ text: String, _ prompt: String, _ model: String,
@@ -335,8 +480,7 @@ struct AiClient {
         _ credentialProvider: (String) throws -> String
     ) async throws -> String {
         let key = try await required(ProviderID.groq, credentialProvider)
-        let body = Self.openAIBody(model, prompt, text, inputMode, outputLimit)
-        var requestBody = body
+        var requestBody = Self.openAIBody(model, prompt, text, inputMode, outputLimit)
         if model.hasPrefix("openai/gpt-oss-") {
             requestBody["reasoning_effort"] = "low"
             requestBody["include_reasoning"] = false
@@ -346,6 +490,21 @@ struct AiClient {
             headers: ["Authorization": "Bearer \(key)"],
             body: requestBody)
         return try outputOrError(result, providerName: "Groq", model: model, inputMode: inputMode)
+    }
+
+    func bai(
+        _ text: String, _ prompt: String, _ model: String,
+        _ inputMode: RequestInputMode, _ outputLimit: Int,
+        _ credentialProvider: (String) throws -> String
+    ) async throws -> String {
+        let key = try await required(ProviderID.bai, credentialProvider)
+        let result = try await requestJSON(
+            url: URL(string: "https://api.b.ai/v1/chat/completions")!,
+            headers: ["Authorization": "Bearer \(key)"],
+            body: Self.openAIBody(model, prompt, text, inputMode, outputLimit))
+        return try outputOrError(
+            result, providerName: Providers.info(for: .bai).name, model: model,
+            inputMode: inputMode)
     }
 
     func cloudflare(
@@ -421,7 +580,7 @@ struct AiClient {
 
     func gemini(
         _ text: String, _ prompt: String, _ model: String,
-        _ inputMode: RequestInputMode, _ outputLimit: Int,
+        _ inputMode: RequestInputMode, _ explicitOutputLimit: Int,
         _ credentialProvider: (String) throws -> String
     ) async throws -> String {
         let key = try await required(ProviderID.gemini, credentialProvider)
@@ -432,8 +591,10 @@ struct AiClient {
                     "parts": [["text": inputMode == .prompt ? text : Self.payload(text)]],
                 ]
             ],
-            "generationConfig": ["maxOutputTokens": Self.maxTokens(text, outputLimit)],
         ]
+        if explicitOutputLimit > 0 {
+            body["generationConfig"] = ["maxOutputTokens": explicitOutputLimit]
+        }
         if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             body["systemInstruction"] = ["parts": [["text": prompt]]]
         }
@@ -447,6 +608,13 @@ struct AiClient {
             let finishReason = first["finishReason"] as? String,
             finishReason == "MAX_TOKENS"
         {
+            if explicitOutputLimit > 0,
+               let usage = result.data["usageMetadata"] as? [String: Any],
+               let thoughts = usage["thoughtsTokenCount"] as? Int, thoughts > 0
+            {
+                throw PromptError.network(
+                    "Response reached this action’s output limit, and the model used \(thoughts) tokens of it for thinking. Raise the limit or set it to Auto.")
+            }
             throw PromptError.outputLimitReached
         }
         let parts = ((result.data["candidates"] as? [[String: Any]])?.first?["content"]

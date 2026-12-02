@@ -1,33 +1,41 @@
+import AppKit
+import ServiceManagement
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Core app behavior and permission state.
 struct GeneralSettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
     @State private var accessibilityTrusted = AXAccess.isTrusted
+    @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var launchAtLoginError: String?
 
     var body: some View {
         SettingsPage(
             title: "General",
-            subtitle: "Choose how Plyph behaves when you work with selected text."
+            subtitle: "Customize Plyph’s appearance, result popover, and capture behavior."
         ) {
             if !accessibilityTrusted {
                 accessibilityNotice
             }
-            behaviorGroup
+            appearanceGroup
+            resultsGroup
+            captureAndStartupGroup
             diagnosticsGroup
         }
-        .onAppear { accessibilityTrusted = AXAccess.isTrusted }
+        .onAppear {
+            accessibilityTrusted = AXAccess.isTrusted
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        }
         .onReceive(NotificationCenter.default.publisher(
             for: NSApplication.didBecomeActiveNotification)) { _ in
             accessibilityTrusted = AXAccess.isTrusted
+            launchAtLogin = SMAppService.mainApp.status == .enabled
         }
     }
 
     private var accessibilityNotice: some View {
         HStack(alignment: .center, spacing: 12) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .foregroundColor(.orange)
+            PlyphIconBadge(systemName: "exclamationmark.triangle.fill", color: .orange, size: 28)
             VStack(alignment: .leading, spacing: 2) {
                 Text("Accessibility permission required")
                     .font(.headline)
@@ -35,44 +43,114 @@ struct GeneralSettingsView: View {
                     "Plyph needs Accessibility to read and replace selected text. "
                         + "Grant access in Privacy & Security settings, then reopen Plyph.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
             Spacer()
             Button("Open System Settings") {
                 AXAccess.openSystemSettings()
             }
+            .plyphGlassButton(prominent: true)
+            .controlSize(.small)
         }
         .padding(16)
-        .background(Color.orange.opacity(0.09))
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .background(Color.orange.opacity(0.09), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
         .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .stroke(Color.orange.opacity(0.65), lineWidth: 1)
+            RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .strokeBorder(Color.orange.opacity(0.55), lineWidth: 1)
         }
     }
 
-    private var behaviorGroup: some View {
-        SettingsSection("Behavior") {
+    private var appearanceGroup: some View {
+        SettingsSection("Appearance") {
+            VStack(alignment: .leading, spacing: 12) {
+                SettingsPickerRow(
+                    title: "Theme",
+                    subtitle: "Match macOS appearance or force light or dark mode."
+                ) {
+                    Picker("Theme", selection: $settings.appTheme) {
+                        Text("System").tag("system")
+                        Text("Light").tag("light")
+                        Text("Dark").tag("dark")
+                    }
+                    .pickerStyle(.segmented)
+                }
+                Divider()
+                SettingsPickerRow(
+                    title: "Popup surface",
+                    subtitle: "Use translucent Liquid Glass or a solid opaque background for result popups."
+                ) {
+                    Picker("Popup surface", selection: $settings.resultPopupAppearance) {
+                        Text("Liquid Glass").tag("system")
+                        Text("Solid").tag("solid")
+                    }
+                    .pickerStyle(.menu)
+                }
+            }
+        }
+    }
+
+    private var resultsGroup: some View {
+        SettingsSection(
+            "Result Popover & Output",
+            subtitle: "Control how generated text is reviewed, compared, and formatted."
+        ) {
             VStack(alignment: .leading, spacing: 12) {
                 SettingsToggleRow(
                     title: "Preview before replacing",
-                    subtitle: "Review, edit, copy, or cancel generated text before it is inserted.",
+                    subtitle: "Review, edit, refine, discuss, or copy generated text before replacing.",
                     isOn: $settings.previewResults)
+                Divider()
+                SettingsPickerRow(
+                    title: "Result presentation",
+                    subtitle: "Show a Look Up-style popover beside selected text or open the full workspace."
+                ) {
+                    Picker("Presentation", selection: $settings.resultPopupMode) {
+                        Text("Auto (smart sizing)").tag("auto")
+                        Text("Compact popover").tag("compact")
+                        Text("Full workspace window").tag("workspace")
+                    }
+                    .pickerStyle(.menu)
+                    .disabled(!settings.previewResults)
+                }
+                Divider()
+                SettingsToggleRow(
+                    title: "Show inline changes by default",
+                    subtitle: "Highlight additions and removals when reviewing transformations.",
+                    isOn: $settings.previewShowChanges,
+                    disabled: !settings.previewResults)
+                Divider()
+                SettingsToggleRow(
+                    title: "Dismiss result popover on outside click",
+                    subtitle: "Close unpinned result popovers when clicking in another window.",
+                    isOn: $settings.resultPopupDismissOnOutsideClick)
+                Divider()
+                SettingsToggleRow(
+                    title: "Prefer plain text output",
+                    subtitle: "Ask the AI to avoid unsolicited Markdown headings, bolding, or code fences.",
+                    isOn: $settings.preferPlainText)
+            }
+        }
+    }
+
+    private var captureAndStartupGroup: some View {
+        SettingsSection("Capture & Startup") {
+            VStack(alignment: .leading, spacing: 12) {
+                SettingsToggleRow(
+                    title: "Launch Plyph at login",
+                    subtitle: "Start Plyph automatically in the menu bar when you sign in to macOS.",
+                    isOn: Binding(
+                        get: { launchAtLogin },
+                        set: { toggleLaunchAtLogin($0) }))
+                if let launchAtLoginError {
+                    Text(launchAtLoginError)
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                }
                 Divider()
                 SettingsToggleRow(
                     title: "Use clipboard as a fallback",
-                    subtitle: "Use previously copied text when Plyph cannot find a selection.",
+                    subtitle: "Use previously copied text when Plyph cannot read a selection directly.",
                     isOn: $settings.clipboardFallback)
-                Divider()
-                SettingsToggleRow(
-                    title: "Show action feedback",
-                    subtitle: "Show progress in the originating toolbar or a stationary status bubble.",
-                    isOn: $settings.pointerFeedback)
-                Divider()
-                SettingsToggleRow(
-                    title: "Show selection toolbar",
-                    subtitle: "Keep the P button beside selected text until you continue working elsewhere.",
-                    isOn: $settings.selectionDotEnabled)
             }
         }
     }
@@ -80,40 +158,48 @@ struct GeneralSettingsView: View {
     private var diagnosticsGroup: some View {
         SettingsSection(
             "Diagnostics",
-            subtitle: "Troubleshooting information is stored locally on this Mac."
+            subtitle: "Troubleshooting logs are stored locally on this Mac."
         ) {
-            SettingsToggleRow(
-                title: "Enable debug logging",
-                subtitle: "Write diagnostic metadata to ~/Library/Logs/Plyph/debug.log.",
-                isOn: $settings.enableDebugLogging)
-        }
-    }
-}
-
-struct ProviderSettingsView: View {
-    @EnvironmentObject private var settings: SettingsStore
-
-    var body: some View {
-        SettingsPage(
-            title: "AI Providers",
-            subtitle: "Choose the service and model Plyph uses for its actions."
-        ) {
-            SettingsSection("Active provider") {
-                VStack(alignment: .leading, spacing: 14) {
-                    LabeledContent("Provider") {
-                        Picker("Provider", selection: $settings.provider) {
-                            ForEach(Providers.all, id: \.id) { provider in
-                                Text(provider.name).tag(provider.id.rawValue)
-                            }
-                        }
-                        .labelsHidden()
-                        .pickerStyle(.menu)
-                        .frame(width: 220)
+            VStack(alignment: .leading, spacing: 12) {
+                SettingsToggleRow(
+                    title: "Enable debug logging",
+                    subtitle: "Write diagnostic metadata to ~/Library/Logs/Plyph/debug.log.",
+                    isOn: $settings.enableDebugLogging)
+                Divider()
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Logs folder")
+                        Text("~/Library/Logs/Plyph")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-                    Divider()
-                    ProviderSectionView(providerID: settings.provider)
+                    Spacer()
+                    Button("Open in Finder") {
+                        let logsURL = FileManager.default.homeDirectoryForCurrentUser
+                            .appendingPathComponent("Library/Logs/Plyph", isDirectory: true)
+                        try? FileManager.default.createDirectory(
+                            at: logsURL, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(logsURL)
+                    }
+                    .plyphGlassButton(prominent: false)
+                    .controlSize(.small)
                 }
             }
+        }
+    }
+
+    private func toggleLaunchAtLogin(_ enabled: Bool) {
+        launchAtLoginError = nil
+        do {
+            if enabled {
+                try SMAppService.mainApp.register()
+            } else {
+                try SMAppService.mainApp.unregister()
+            }
+            launchAtLogin = SMAppService.mainApp.status == .enabled
+        } catch {
+            launchAtLoginError = "Could not update Login Items: \(error.localizedDescription)"
+            launchAtLogin = SMAppService.mainApp.status == .enabled
         }
     }
 }
@@ -124,19 +210,23 @@ struct ShortcutSettingsView: View {
     var body: some View {
         SettingsPage(
             title: "Shortcuts",
-            subtitle: "Run frequent actions without opening the menu bar item."
+            subtitle: "Trigger Ask, transformations, or the searchable command palette from any app."
         ) {
             SettingsSection("Global shortcuts") {
                 VStack(alignment: .leading, spacing: 10) {
-                    ShortcutRow(title: "Correct", binding: Binding(
+                    ShortcutRow(title: "Ask AI", binding: Binding(
+                        get: { settings.askShortcut },
+                        set: { settings.askShortcut = $0 }))
+                    Divider()
+                    ShortcutRow(title: "Correct selected text", binding: Binding(
                         get: { settings.correctShortcut },
                         set: { settings.correctShortcut = $0 }))
                     Divider()
-                    ShortcutRow(title: "Rewrite", binding: Binding(
+                    ShortcutRow(title: "Rewrite selected text", binding: Binding(
                         get: { settings.rewriteShortcut },
                         set: { settings.rewriteShortcut = $0 }))
                     Divider()
-                    ShortcutRow(title: "Open actions", binding: Binding(
+                    ShortcutRow(title: "Open actions palette", binding: Binding(
                         get: { settings.actionsShortcut },
                         set: { settings.actionsShortcut = $0 }))
                 }
@@ -144,12 +234,12 @@ struct ShortcutSettingsView: View {
 
             SettingsSection(
                 "Action palette",
-                subtitle: "Choose where the Open Actions shortcut displays its menu."
+                subtitle: "Choose where the Open Actions shortcut displays its searchable menu."
             ) {
                 Picker("Position", selection: $settings.actionPalettePosition) {
-                    Text("Do not show a palette").tag("disabled")
-                    Text("Center of active screen").tag("monitor-center")
                     Text("Near pointer").tag("near-pointer")
+                    Text("Center of active screen").tag("monitor-center")
+                    Text("Open menu bar menu instead").tag("disabled")
                 }
                 .pickerStyle(.radioGroup)
             }
@@ -159,29 +249,30 @@ struct ShortcutSettingsView: View {
 
 struct ApplicationsSettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
+    @State private var showRunningPicker = false
 
     var body: some View {
         SettingsPage(
             title: "Applications",
-            subtitle: "Control where the selection toolbar is allowed to appear."
+            subtitle: "Control where the floating selection toolbar is allowed to appear."
         ) {
             SettingsSection(
                 "Excluded applications",
-                subtitle: "Plyph never shows its selection toolbar in these apps."
+                subtitle: "Plyph never shows its floating selection toolbar in these apps."
             ) {
                 VStack(alignment: .leading, spacing: 10) {
                     if settings.excludedAppIdentifierList.isEmpty {
                         VStack(spacing: 6) {
                             Image(systemName: "app.badge.checkmark")
                                 .font(.title2)
-                                .foregroundColor(.secondary)
+                                .foregroundStyle(.secondary)
                             Text("No applications excluded")
                                 .fontWeight(.medium)
                             Text("The selection toolbar can appear in any supported app.")
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .foregroundStyle(.secondary)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 100)
+                        .frame(maxWidth: .infinity, minHeight: 96)
                     } else {
                         ForEach(settings.excludedAppIdentifierList, id: \.self) { identifier in
                             ExcludedAppRow(bundleIdentifier: identifier) {
@@ -194,11 +285,25 @@ struct ApplicationsSettingsView: View {
                     }
 
                     Divider()
-                    Button(action: chooseApplicationsToExclude) {
-                        Label("Add Application…", systemImage: "plus")
+                    HStack(spacing: 10) {
+                        Button {
+                            showRunningPicker = true
+                        } label: {
+                            Label("Choose Running App…", systemImage: "macwindow")
+                        }
+                        .plyphGlassButton(prominent: false)
+
+                        Button(action: chooseApplicationsToExclude) {
+                            Label("Browse Applications…", systemImage: "plus")
+                        }
+                        .plyphGlassButton(prominent: false)
                     }
                 }
             }
+        }
+        .sheet(isPresented: $showRunningPicker) {
+            RunningAppExclusionSheet()
+                .environmentObject(settings)
         }
     }
 
@@ -220,6 +325,69 @@ struct ApplicationsSettingsView: View {
                 }
             }
         }
+    }
+}
+
+private struct RunningAppExclusionSheet: View {
+    @EnvironmentObject private var settings: SettingsStore
+    @Environment(\.dismiss) private var dismiss
+    @State private var search = ""
+
+    private var candidates: [NSRunningApplication] {
+        let excluded = Set(settings.excludedAppIdentifierList)
+        return NSWorkspace.shared.runningApplications
+            .filter { app in
+                guard app.activationPolicy == .regular,
+                      let id = app.bundleIdentifier, !id.isEmpty,
+                      app.processIdentifier != ProcessInfo.processInfo.processIdentifier,
+                      !excluded.contains(id.lowercased())
+                else { return false }
+                if search.trimmingCharacters(in: .whitespaces).isEmpty { return true }
+                return (app.localizedName ?? "").localizedCaseInsensitiveContains(search)
+                    || id.localizedCaseInsensitiveContains(search)
+            }
+            .sorted { ($0.localizedName ?? "") < ($1.localizedName ?? "") }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Choose a running app")
+                .font(.headline)
+            TextField("Search running apps…", text: $search)
+                .textFieldStyle(.roundedBorder)
+
+            List(candidates, id: \.processIdentifier) { app in
+                HStack(spacing: 10) {
+                    if let icon = app.icon {
+                        Image(nsImage: icon)
+                            .resizable()
+                            .frame(width: 22, height: 22)
+                    }
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text(app.localizedName ?? "App")
+                        Text(app.bundleIdentifier ?? "")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Exclude") {
+                        if let id = app.bundleIdentifier {
+                            settings.excludeApp(bundleIdentifier: id)
+                        }
+                    }
+                    .controlSize(.small)
+                }
+            }
+            .frame(height: 260)
+
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
     }
 }
 
@@ -247,7 +415,7 @@ private struct ExcludedAppRow: View {
                         .scaledToFit()
                 } else {
                     Image(systemName: "app.dashed")
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
             }
             .frame(width: 24, height: 24)
@@ -256,7 +424,7 @@ private struct ExcludedAppRow: View {
                 Text(displayName)
                 Text(bundleIdentifier)
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(1)
             }
             Spacer()
@@ -270,7 +438,6 @@ private struct ExcludedAppRow: View {
     }
 }
 
-/// One shortcut row: label plus a click-to-record recorder field.
 struct ShortcutRow: View {
     let title: String
     @Binding var binding: HotKeyCombo

@@ -1,16 +1,11 @@
 import Foundation
 
-/// A model option offered by a provider.
 struct ModelOption: Codable, Equatable, Identifiable {
     var id: String
     var name: String
 }
 
-/// Fetches and caches the model list for each provider — a port of the GNOME
-/// `models.js`, including provider-specific endpoints, filters and error
-/// messages. The cache is stored (non-secret) in the `model-cache` setting.
 enum ModelCatalog {
-    /// Session with the GNOME's 20-second model-fetch timeout.
     private static let session: URLSession = {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.timeoutIntervalForRequest = 20
@@ -56,15 +51,22 @@ enum ModelCatalog {
                                 try KeychainStore.read(provider: $0)
                             }) async throws -> [ModelOption] {
         let models: [ModelOption]
-        switch provider {
-        case ProviderID.ollama.rawValue:
-            models = try await fetchOllama(config: config)
-        case ProviderID.cloudflare.rawValue:
-            models = try await fetchCloudflare(config: config, credentialProvider)
-        case ProviderID.gemini.rawValue:
-            models = try await fetchGemini(credentialProvider)
-        default:
-            models = try await fetchOpenAICompatible(provider: provider, credentialProvider)
+        if let custom = config.customProviders.first(where: { $0.id == provider }) {
+            models = try await fetchCustomOpenAICompatible(
+                profile: custom, credentialProvider: credentialProvider)
+        } else {
+            switch provider {
+            case ProviderID.ollama.rawValue:
+                models = try await fetchOllama(config: config)
+            case ProviderID.chatgpt.rawValue:
+                models = try await ChatGptClient.shared.fetchModels(accountID: config.chatGptAccountID)
+            case ProviderID.cloudflare.rawValue:
+                models = try await fetchCloudflare(config: config, credentialProvider)
+            case ProviderID.gemini.rawValue:
+                models = try await fetchGemini(credentialProvider)
+            default:
+                models = try await fetchOpenAICompatible(provider: provider, credentialProvider)
+            }
         }
         return uniqueSorted(models)
     }
@@ -129,6 +131,39 @@ enum ModelCatalog {
             }
         }
         return parsed
+    }
+
+    private static func fetchCustomOpenAICompatible(
+        profile: CustomProviderProfile,
+        credentialProvider: (String) throws -> String
+    ) async throws -> [ModelOption] {
+        let base = try CustomProviderProfile.validateURL(profile.url)
+        guard let url = URL(string: "\(base)/models") else {
+            throw PromptError.network("Invalid URL for \(profile.name).")
+        }
+        var headers: [String: String] = [:]
+        if let key = try? credentialProvider(profile.id) {
+            let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                headers["Authorization"] = "Bearer \(trimmed)"
+            }
+        }
+        if profile.hasCustomHeaders {
+            let account = CustomProviderProfile.customHeadersKeychainAccount(for: profile.id)
+            if let rawHeaders = try? credentialProvider(account),
+               !rawHeaders.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               let customHeaders = try? CustomProviderProfile.validateHeadersJSON(rawHeaders)
+            {
+                for (k, v) in customHeaders { headers[k] = v }
+            }
+        }
+        let data = try await getJSON(url: url, headers: headers, providerName: profile.name)
+        let models = data["data"] as? [[String: Any]] ?? []
+        return models.compactMap { model in
+            let id = (model["id"] as? String) ?? ""
+            guard !id.isEmpty else { return nil }
+            return ModelOption(id: id, name: (model["name"] as? String) ?? id)
+        }
     }
 
     private static func fetchOllama(config: AiConfig) async throws -> [ModelOption] {
@@ -262,6 +297,7 @@ enum ModelCatalog {
             ProviderID.cerebras.rawValue: "https://api.cerebras.ai/v1/models",
             ProviderID.openai.rawValue: "https://api.openai.com/v1/models",
             ProviderID.vercel.rawValue: "https://ai-gateway.vercel.sh/v1/models",
+            ProviderID.bai.rawValue: "https://api.b.ai/v1/models",
         ]
         guard let urlString = endpoints[provider],
             let url = URL(string: urlString)
@@ -295,8 +331,6 @@ enum ModelCatalog {
         return options
     }
 
-    /// Options for the picker: cached list plus the currently configured model
-    /// when missing (port of `_setModelOptions`).
     static func pickerOptions(provider: String, current: String,
                               defaults: UserDefaults = .standard) -> [ModelOption] {
         var options = cachedModels(provider: provider, defaults: defaults)

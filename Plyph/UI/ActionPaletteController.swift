@@ -1,44 +1,27 @@
 import AppKit
+import SwiftUI
 
-/// The floating action palette: a lightweight, non-activating panel with
-/// keyboard navigation (Up/Down/Enter/Escape), positioned at the screen center
-/// or near the pointer depending on the `action-palette-position` setting.
 @MainActor
-final class ActionPaletteController: NSObject {
+final class ActionPaletteController: NSObject, NSWindowDelegate {
     static let shared = ActionPaletteController()
 
-    private let rowHeight: CGFloat = 24
-    private let separatorHeight: CGFloat = 5
-    private let outerPadding: CGFloat = 4
-
     private var panel: ActionPalettePanel?
-    private var table: NSTableView?
-    private var items: [PaletteItem] = []
-    private var selectedRow = -1
+    private let viewModel = ActionPaletteViewModel()
     private var modeHandler: ((RunMode) -> Void)?
     private var askHandler: (() -> Void)?
-    private var eventMonitor: Any?
+    private var globalMonitor: Any?
+    private var localKeyMonitor: Any?
+    private var nonActivating = false
 
-    struct PaletteItem {
+    struct PaletteEntry: Identifiable {
+        let id: String
         let name: String
-        let icon: NSImage?
+        let iconName: String
         let mode: RunMode
-        let isSeparator: Bool
         let isAsk: Bool
-
-        init(
-            name: String,
-            icon: NSImage?,
-            mode: RunMode,
-            isSeparator: Bool,
-            isAsk: Bool = false
-        ) {
-            self.name = name
-            self.icon = icon
-            self.mode = mode
-            self.isSeparator = isSeparator
-            self.isAsk = isAsk
-        }
+        let isSeparatorBefore: Bool
+        let shortcutHint: String
+        let searchPrompt: String
     }
 
     override private init() {
@@ -47,300 +30,430 @@ final class ActionPaletteController: NSObject {
 
     var isOpen: Bool { panel != nil }
 
+    func contains(screenPoint: NSPoint) -> Bool {
+        guard let panel, panel.isVisible else { return false }
+        return panel.frame.insetBy(dx: -4, dy: -4).contains(screenPoint)
+    }
+
     func show(
         context: SelectionContext? = nil,
+        anchorToolbarRect: NSRect? = nil,
         modeHandler: @escaping (RunMode) -> Void,
         askHandler: @escaping () -> Void
     ) {
-        guard panel == nil else { return }
+        if isOpen { close() }
         self.modeHandler = modeHandler
         self.askHandler = askHandler
-        buildItems(context: context)
-        buildPanel()
-        positionPanel()
-        selectedRow = -1
-        table?.deselectAll(nil)
-        panel?.makeKeyAndOrderFront(nil)
+        self.nonActivating = anchorToolbarRect != nil
 
-        // Start global monitor to capture clicks outside and keyboard navigation
-        // since our panel is strictly non-key to preserve Safari's selection.
-        eventMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.keyDown, .leftMouseDown, .rightMouseDown]
-        ) { [weak self] event in
-            guard let self = self else { return }
-            if event.type == .leftMouseDown || event.type == .rightMouseDown {
-                // If clicked outside the panel, close it.
-                if let panel = self.panel, !panel.frame.contains(NSEvent.mouseLocation) {
-                    self.close()
-                }
-            } else if event.type == .keyDown {
-                self.handleKey(event)
-            }
+        let entries = buildEntries(context: context)
+        viewModel.allEntries = entries
+        viewModel.query = ""
+        viewModel.selectedIndex = entries.isEmpty ? -1 : 0
+        viewModel.showSearch = !nonActivating
+        viewModel.providerBadge = Providers.formatProviderBadge(settings: SettingsStore.shared)
+
+        let paletteWidth: CGFloat = nonActivating ? 256 : 292
+        let estimatedHeight = computeHeight(for: viewModel.filteredEntries.count)
+        let panel = ActionPalettePanel(
+            contentRect: NSRect(x: 0, y: 0, width: paletteWidth, height: estimatedHeight),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false)
+        panel.isFloatingPanel = true
+        panel.allowsBecomingKey = !nonActivating
+        GlassSurfaceBuilder.applyAppearance(to: panel)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+        panel.hidesOnDeactivate = false
+        panel.delegate = self
+
+        let preferSolid = SettingsStore.shared.resultPopupAppearance == "solid"
+        let surface = GlassSurfaceBuilder.makeFloatingSurface(
+            frame: NSRect(x: 0, y: 0, width: paletteWidth, height: estimatedHeight),
+            cornerRadius: 14,
+            preferSolid: preferSolid)
+
+        let rootView = ActionPaletteView(
+            viewModel: viewModel,
+            onActivate: { [weak self] entry in self?.activate(entry) },
+            onClose: { [weak self] in self?.close() },
+            onFilterChanged: { [weak self] in self?.resizeToFitFiltered() })
+            .preferredColorScheme(GlassSurfaceBuilder.resolvedColorScheme())
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = surface.contentHost.bounds
+        hosting.autoresizingMask = [.width, .height]
+        hosting.appearance = GlassSurfaceBuilder.resolvedAppearance()
+        surface.contentHost.addSubview(hosting)
+
+        panel.contentView = surface.container
+        self.panel = panel
+        positionPanel(panel, anchorToolbarRect: anchorToolbarRect)
+        panel.layoutIfNeeded()
+        panel.displayIfNeeded()
+
+        if nonActivating {
+            panel.orderFrontRegardless()
+        } else {
+            panel.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
         }
+
+        installMonitors()
     }
 
     func close() {
-        if let monitor = eventMonitor {
-            NSEvent.removeMonitor(monitor)
-            eventMonitor = nil
+        if let m = globalMonitor {
+            NSEvent.removeMonitor(m)
+            globalMonitor = nil
+        }
+        if let m = localKeyMonitor {
+            NSEvent.removeMonitor(m)
+            localKeyMonitor = nil
         }
         guard let panel else { return }
         self.panel = nil
+        panel.allowsBecomingKey = false
+        panel.delegate = nil
         panel.orderOut(nil)
-        panel.close()
+        panel.contentView = nil
     }
 
-    // MARK: Items (built-ins, separator, enabled custom actions)
-
-    private func buildItems(context: SelectionContext?) {
+    private func buildEntries(context: SelectionContext?) -> [PaletteEntry] {
         let settings = SettingsStore.shared
         let descriptors = ActionCatalog.all(settings: settings)
             .filter { $0.isVisible(in: context) }
         let builtIns = descriptors.filter { $0.reference.customID == nil }
         let custom = descriptors.filter { $0.reference.customID != nil }
 
-        items = builtIns.compactMap { descriptor in
-            PaletteItem(
-                name: descriptor.name,
-                icon: descriptor.icon,
-                mode: descriptor.mode ?? .prompt,
-                isSeparator: false,
-                isAsk: descriptor.isAsk)
+        var list: [PaletteEntry] = builtIns.map { d in
+            PaletteEntry(
+                id: d.id,
+                name: d.name,
+                iconName: d.iconName,
+                mode: d.mode ?? .prompt,
+                isAsk: d.isAsk,
+                isSeparatorBefore: false,
+                shortcutHint: shortcutHint(for: d.reference, settings: settings),
+                searchPrompt: "")
         }
-        if !custom.isEmpty {
-            items.insert(
-                PaletteItem(name: "", icon: nil, mode: .correct, isSeparator: true),
-                at: items.count)
-            items += custom.compactMap { descriptor in
-                guard let mode = descriptor.mode else { return nil }
-                return PaletteItem(
-                    name: descriptor.name,
-                    icon: descriptor.icon,
-                    mode: mode,
-                    isSeparator: false)
-            }
+
+        for (idx, d) in custom.enumerated() {
+            guard let mode = d.mode else { continue }
+            let promptText: String
+            if case .custom(let act) = mode { promptText = act.prompt } else { promptText = "" }
+            list.append(PaletteEntry(
+                id: d.id,
+                name: d.name,
+                iconName: d.iconName,
+                mode: mode,
+                isAsk: false,
+                isSeparatorBefore: idx == 0,
+                shortcutHint: "",
+                searchPrompt: promptText))
+        }
+        return list
+    }
+
+    private func shortcutHint(for ref: ActionReference, settings: SettingsStore) -> String {
+        switch ref {
+        case .ask: return settings.askShortcut.displayString
+        case .correct: return settings.correctShortcut.displayString
+        case .rewrite: return settings.rewriteShortcut.displayString
+        default: return ""
         }
     }
 
-    // MARK: Panel construction
-
-    private func buildPanel() {
-        let widestTitle = items
-            .filter { !$0.isSeparator }
-            .map {
-                ($0.name as NSString).size(
-                    withAttributes: [.font: NSFont.systemFont(ofSize: 13)]
-                ).width
-            }
-            .max() ?? 150
-
-        // Match the density of a native contextual menu: just enough room for
-        // the icon, title and menu insets, rather than a fixed wide palette.
-        let paletteWidth = min(300, max(200, ceil(widestTitle + 46)))
-        let listHeight = items.reduce(CGFloat.zero) { total, item in
-            total + (item.isSeparator ? separatorHeight : rowHeight)
-        }
-        let maxHeight = (NSScreen.main?.visibleFrame.height ?? 800) * 0.55
-        let paletteHeight = min(listHeight + outerPadding * 2, maxHeight)
-
-        let panel = ActionPalettePanel(
-            contentRect: NSRect(x: 0, y: 0, width: paletteWidth, height: paletteHeight),
-            styleMask: [.borderless, .nonactivatingPanel],
-            backing: .buffered, defer: false)
-        panel.isOpaque = false
-        panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.level = .floating
-        panel.isReleasedWhenClosed = false
-        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
-        panel.hidesOnDeactivate = false
-        panel.delegate = self
-        panel.keyHandler = { [weak self] event in self?.handleKey(event) }
-
-        let effect = NSVisualEffectView(
-            frame: NSRect(x: 0, y: 0, width: paletteWidth, height: paletteHeight))
-        effect.material = .menu
-        effect.state = .active
-        effect.blendingMode = .behindWindow
-        effect.wantsLayer = true
-        effect.layer?.cornerRadius = 8
-        effect.layer?.cornerCurve = .continuous
-        effect.layer?.masksToBounds = true
-        panel.contentView = effect
-
-        let table = NSTableView()
-        table.headerView = nil
-        table.rowHeight = rowHeight
-        table.backgroundColor = .clear
-        table.selectionHighlightStyle = .regular
-        table.intercellSpacing = NSSize(width: 0, height: 0)
-        table.style = .fullWidth
-        let column = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("action"))
-        column.width = paletteWidth - outerPadding * 2
-        table.addTableColumn(column)
-        table.dataSource = self
-        table.delegate = self
-        table.target = self
-        table.action = #selector(rowClicked)
-        self.table = table
-
-        let scroll = NSScrollView()
-        scroll.documentView = table
-        scroll.hasVerticalScroller = listHeight > maxHeight - outerPadding * 2
-        scroll.drawsBackground = false
-        scroll.translatesAutoresizingMaskIntoConstraints = false
-
-        effect.addSubview(scroll)
-
-        NSLayoutConstraint.activate([
-            scroll.topAnchor.constraint(equalTo: effect.topAnchor, constant: outerPadding),
-            scroll.leadingAnchor.constraint(equalTo: effect.leadingAnchor, constant: outerPadding),
-            scroll.trailingAnchor.constraint(equalTo: effect.trailingAnchor, constant: -outerPadding),
-            scroll.bottomAnchor.constraint(equalTo: effect.bottomAnchor, constant: -outerPadding),
-        ])
-
-        self.panel = panel
+    private func computeHeight(for itemCount: Int) -> CGFloat {
+        let searchH: CGFloat = viewModel.showSearch ? 42 : 0
+        let footerH: CGFloat = 28
+        let rowsH = max(36, CGFloat(itemCount) * 30 + 10)
+        let maxH = min(420, (NSScreen.main?.visibleFrame.height ?? 800) * 0.58)
+        return min(maxH, searchH + rowsH + footerH + 16)
     }
 
-    private func positionPanel() {
+    private func resizeToFitFiltered() {
         guard let panel else { return }
-        let mouse = NSEvent.mouseLocation
-        let screen = NSScreen.screens.first { $0.frame.contains(mouse) } ?? NSScreen.main
-        guard let screen else { return }
-
-        if SettingsStore.shared.actionPalettePosition == "monitor-center" {
+        let nextH = computeHeight(for: viewModel.filteredEntries.count)
+        guard abs(panel.frame.height - nextH) > 2 else { return }
+        let topY = panel.frame.maxY
+        var nextFrame = panel.frame
+        nextFrame.size.height = nextH
+        nextFrame.origin.y = topY - nextH
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(panel.frame.origin) }) ?? NSScreen.main {
             let visible = screen.visibleFrame
-            let origin = NSPoint(
-                x: visible.midX - panel.frame.width / 2,
-                y: visible.midY - panel.frame.height / 2)
-            panel.setFrameOrigin(origin)
+            nextFrame.origin.y = max(visible.minY + 8, min(nextFrame.origin.y, visible.maxY - nextH - 8))
+        }
+        panel.setFrame(nextFrame, display: true)
+    }
+
+    private func positionPanel(_ panel: NSPanel, anchorToolbarRect: NSRect?) {
+        let mouse = NSEvent.mouseLocation
+        let refPoint = anchorToolbarRect.map { NSPoint(x: $0.midX, y: $0.midY) } ?? mouse
+        let screen = NSScreen.screens.first { $0.frame.contains(refPoint) } ?? NSScreen.main
+        guard let visible = screen?.visibleFrame else {
+            panel.center()
+            return
+        }
+
+        let w = panel.frame.width
+        let h = panel.frame.height
+        var origin: NSPoint
+
+        if let anchor = anchorToolbarRect {
+            let x = anchor.maxX - w >= visible.minX + 8 ? anchor.maxX - w : anchor.minX
+            var y = anchor.minY - h - 6
+            if y < visible.minY + 8 && anchor.maxY + h + 6 <= visible.maxY - 8 {
+                y = anchor.maxY + 6
+            }
+            origin = NSPoint(x: x, y: y)
+        } else if SettingsStore.shared.actionPalettePosition == "monitor-center" {
+            origin = NSPoint(x: visible.midX - w / 2, y: visible.midY - h / 2)
         } else {
-            var x = mouse.x + 8
-            var y = mouse.y - panel.frame.height - 8
-            x = min(max(x, screen.visibleFrame.minX),
-                    screen.visibleFrame.maxX - panel.frame.width)
-            y = min(max(y, screen.visibleFrame.minY),
-                    screen.visibleFrame.maxY - panel.frame.height)
-            panel.setFrameOrigin(NSPoint(x: x, y: y))
+            origin = NSPoint(x: mouse.x - w / 2, y: mouse.y - h - 12)
+        }
+
+        origin.x = max(visible.minX + 8, min(origin.x, visible.maxX - w - 8))
+        origin.y = max(visible.minY + 8, min(origin.y, visible.maxY - h - 8))
+        panel.setFrameOrigin(origin)
+    }
+
+    private func installMonitors() {
+        globalMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .keyDown]
+        ) { [weak self] event in
+            Task { @MainActor [weak self] in
+                guard let self, let panel = self.panel else { return }
+                if event.type == .leftMouseDown || event.type == .rightMouseDown {
+                    if !panel.frame.contains(NSEvent.mouseLocation) {
+                        self.close()
+                    }
+                } else if event.type == .keyDown, self.nonActivating {
+                    self.handleNavigationKey(event)
+                }
+            }
+        }
+
+        localKeyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self, let panel = self.panel, event.window === panel else { return event }
+            if self.handleNavigationKey(event) {
+                return nil
+            }
+            return event
         }
     }
 
-    // MARK: Interaction
-
-    func handleKey(_ event: NSEvent) {
+    @discardableResult
+    private func handleNavigationKey(_ event: NSEvent) -> Bool {
+        let count = viewModel.filteredEntries.count
         switch Int(event.keyCode) {
-        case 126:  // Up
-            moveSelection(-1)
-        case 125:  // Down
-            moveSelection(1)
-        case 36, 76:  // Return / keypad Enter
-            activateSelection()
-        case 53:  // Escape
+        case 53: // Escape
             close()
+            return true
+        case 126: // Up
+            guard count > 0 else { return true }
+            viewModel.selectedIndex = (viewModel.selectedIndex - 1 + count) % count
+            return true
+        case 125: // Down
+            guard count > 0 else { return true }
+            viewModel.selectedIndex = (viewModel.selectedIndex + 1) % count
+            return true
+        case 36, 76: // Return
+            let list = viewModel.filteredEntries
+            if viewModel.selectedIndex >= 0 && viewModel.selectedIndex < list.count {
+                activate(list[viewModel.selectedIndex])
+                return true
+            }
+            return false
         default:
-            break
+            return false
         }
     }
 
-    private func moveSelection(_ offset: Int) {
-        guard let table else { return }
-        let rows = items.enumerated().filter { !$0.element.isSeparator }.map(\.offset)
-        guard !rows.isEmpty else { return }
-        let nextIndex: Int
-        if let currentIndex = rows.firstIndex(of: selectedRow) {
-            nextIndex = (currentIndex + offset + rows.count) % rows.count
-        } else {
-            nextIndex = offset < 0 ? rows.count - 1 : 0
-        }
-        selectedRow = rows[nextIndex]
-        table.selectRowIndexes(IndexSet(integer: selectedRow), byExtendingSelection: false)
-        table.scrollRowToVisible(selectedRow)
-    }
-
-    private func activateSelection() {
-        guard selectedRow >= 0, selectedRow < items.count else { return }
-        let item = items[selectedRow]
-        guard !item.isSeparator else { return }
+    private func activate(_ entry: PaletteEntry) {
         close()
-        if item.isAsk {
+        SelectionDotController.shared.hideToolbar()
+        if entry.isAsk {
             askHandler?()
         } else {
-            modeHandler?(item.mode)
+            modeHandler?(entry.mode)
         }
     }
 
-    @objc private func rowClicked() {
-        let clicked = table?.clickedRow ?? -1
-        guard clicked >= 0, clicked < items.count, !items[clicked].isSeparator else { return }
-        selectedRow = clicked
-        activateSelection()
-    }
-}
-
-// MARK: - Table data
-
-extension ActionPaletteController: NSTableViewDataSource, NSTableViewDelegate {
-    func numberOfRows(in tableView: NSTableView) -> Int {
-        items.count
-    }
-
-    func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
-        items[row].isSeparator ? separatorHeight : rowHeight
-    }
-
-    func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int)
-        -> NSView?
-    {
-        let item = items[row]
-        if item.isSeparator {
-            let box = NSBox()
-            box.boxType = .separator
-            return box
-        }
-
-        let container = NSStackView()
-        container.orientation = .horizontal
-        container.spacing = 6
-        container.alignment = .centerY
-        container.edgeInsets = NSEdgeInsets(top: 0, left: 6, bottom: 0, right: 6)
-
-        if let icon = item.icon {
-            let imageView = NSImageView(image: icon)
-            imageView.contentTintColor = .secondaryLabelColor
-            imageView.translatesAutoresizingMaskIntoConstraints = false
-            imageView.widthAnchor.constraint(equalToConstant: 13).isActive = true
-            imageView.heightAnchor.constraint(equalToConstant: 13).isActive = true
-            container.addArrangedSubview(imageView)
-        }
-
-        let label = NSTextField(labelWithString: item.name)
-        label.font = .systemFont(ofSize: 13)
-        label.lineBreakMode = .byTruncatingTail
-        container.addArrangedSubview(label)
-        return container
-    }
-
-    func tableView(_ tableView: NSTableView, shouldSelectRow row: Int) -> Bool {
-        !items[row].isSeparator
-    }
-}
-
-// MARK: - Panel delegate (close when the palette loses key focus or on click outside)
-
-extension ActionPaletteController: NSWindowDelegate {
     func windowDidResignKey(_ notification: Notification) {
-        // Since we are no longer key, this won't fire for our panel, but we handle closing via global monitor.
+        if !nonActivating {
+            close()
+        }
     }
 }
 
-// MARK: - Panel subclass
+@MainActor
+private final class ActionPaletteViewModel: ObservableObject {
+    @Published var allEntries: [ActionPaletteController.PaletteEntry] = []
+    @Published var query: String = ""
+    @Published var selectedIndex: Int = 0
+    @Published var showSearch: Bool = true
+    @Published var providerBadge: String = ""
 
-/// NSPanel subclass that strictly prevents becoming key. This is crucial for Safari
-/// and Chromium web editors: if the palette becomes key, the browser's DOM loses
-/// focus and clears its active selection, breaking text replacement.
+    var filteredEntries: [ActionPaletteController.PaletteEntry] {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return allEntries }
+        return allEntries.filter {
+            $0.name.localizedCaseInsensitiveContains(q)
+                || $0.searchPrompt.localizedCaseInsensitiveContains(q)
+        }
+    }
+}
+
+private struct ActionPaletteView: View {
+    @ObservedObject var viewModel: ActionPaletteViewModel
+    let onActivate: (ActionPaletteController.PaletteEntry) -> Void
+    let onClose: () -> Void
+    let onFilterChanged: () -> Void
+    @FocusState private var searchFocused: Bool
+
+    var body: some View {
+        VStack(spacing: 0) {
+            if viewModel.showSearch {
+                HStack(spacing: 7) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                    TextField("Search actions…", text: $viewModel.query)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 13))
+                        .focused($searchFocused)
+                    if !viewModel.query.isEmpty {
+                        Button {
+                            viewModel.query = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.borderless)
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+
+                Divider().opacity(0.45)
+            }
+
+            let items = viewModel.filteredEntries
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        if items.isEmpty {
+                            Text("No matching actions")
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .frame(maxWidth: .infinity, alignment: .center)
+                                .padding(.vertical, 14)
+                        } else {
+                            let showSeparators = viewModel.query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, entry in
+                                if showSeparators && entry.isSeparatorBefore && index > 0 {
+                                    Divider()
+                                        .opacity(0.45)
+                                        .padding(.horizontal, 8)
+                                        .padding(.vertical, 3)
+                                }
+                                ActionPaletteRow(
+                                    entry: entry,
+                                    isSelected: index == viewModel.selectedIndex
+                                ) {
+                                    onActivate(entry)
+                                }
+                                .id(index)
+                                .onHover { hovering in
+                                    if hovering { viewModel.selectedIndex = index }
+                                }
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+                .onChange(of: viewModel.selectedIndex) { idx in
+                    if idx >= 0 && idx < items.count {
+                        proxy.scrollTo(idx, anchor: .center)
+                    }
+                }
+            }
+
+            Divider().opacity(0.45)
+
+            HStack(spacing: 6) {
+                PlyphMarkView(size: 11, useAccent: false)
+                    .opacity(0.7)
+                Text(viewModel.providerBadge)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer()
+            }
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+        }
+        .onAppear {
+            if viewModel.showSearch {
+                DispatchQueue.main.async { searchFocused = true }
+            }
+        }
+        .onChange(of: viewModel.query) { _ in
+            viewModel.selectedIndex = viewModel.filteredEntries.isEmpty ? -1 : 0
+            onFilterChanged()
+        }
+    }
+}
+
+private struct ActionPaletteRow: View {
+    let entry: ActionPaletteController.PaletteEntry
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: entry.iconName)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(isSelected ? Color.white : Color.secondary)
+                    .frame(width: 16)
+
+                Text(entry.name)
+                    .font(.system(size: 13, weight: .regular))
+                    .foregroundStyle(isSelected ? Color.white : Color.primary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                Spacer(minLength: 6)
+
+                if !entry.shortcutHint.isEmpty {
+                    Text(entry.shortcutHint)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(isSelected ? Color.white.opacity(0.85) : Color.secondary)
+                }
+            }
+            .padding(.horizontal, 9)
+            .padding(.vertical, 5.5)
+            .background(
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(isSelected ? Color.accentColor : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 final class ActionPalettePanel: NSPanel {
-    var keyHandler: ((NSEvent) -> Void)?
+    var allowsBecomingKey: Bool = false
 
-    override var canBecomeKey: Bool { false }
+    override var canBecomeKey: Bool { allowsBecomingKey }
     override var canBecomeMain: Bool { false }
 }

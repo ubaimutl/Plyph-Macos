@@ -1,18 +1,11 @@
 import AppKit
 import Foundation
 
-/// A snapshot of the pasteboard contents so the user's clipboard can be
-/// restored after the explicit-copy capture or a paste-based replacement.
 struct ClipboardSnapshot {
-    /// Serializable copy of every pasteboard item's data.
     let items: [[NSPasteboard.PasteboardType: Data]]
-    /// Pasteboard text at snapshot time (used for the clipboard-fallback).
     let string: String
 }
 
-/// Pasteboard helpers: snapshot/restore, change detection via `changeCount`,
-/// and string write/read. Nothing here relies on fixed sleeps for correctness;
-/// consumers wait on `changeCount` transitions.
 enum ClipboardStore {
     static var changeCount: Int {
         NSPasteboard.general.changeCount
@@ -32,7 +25,6 @@ enum ClipboardStore {
         pasteboard.setString(text, forType: .string)
     }
 
-    /// Captures the pasteboard contents. Returns nil when the pasteboard is empty.
     static func snapshot() -> ClipboardSnapshot? {
         let pasteboard = NSPasteboard.general
         let string = pasteboard.string(forType: .string) ?? ""
@@ -54,7 +46,6 @@ enum ClipboardStore {
         return ClipboardSnapshot(items: items, string: string)
     }
 
-    /// Restores a snapshot. Best effort: types that cannot be serialized are skipped.
     static func restore(_ snapshot: ClipboardSnapshot?) {
         guard let snapshot else { return }
         let pasteboard = NSPasteboard.general

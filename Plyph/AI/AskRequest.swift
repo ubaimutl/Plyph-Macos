@@ -5,9 +5,6 @@ struct AskConversationTurn: Equatable {
     let response: String
 }
 
-/// Builds the instruction-mode request used by the built-in Ask action.
-/// Networking, provider selection, model selection, limits, and response
-/// handling continue to go through the existing AiClient prompt-mode path.
 enum AskRequest {
     static let systemPrompt =
         "Use the provided context and the user's instruction to produce the requested response. " +

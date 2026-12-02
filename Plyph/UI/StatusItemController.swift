@@ -1,16 +1,11 @@
 import AppKit
 
-/// Manages the menu bar status item icon states: Plyph logo by default,
-/// then loading while working and success briefly after completion.
 @MainActor
 final class StatusItemController {
     let item: NSStatusItem
 
     private var resetTask: Task<Void, Never>?
 
-    /// The canonical Plyph symbolic mark from the GNOME project. The SVG
-    /// has a large intrinsic canvas, so force it to menu-bar dimensions before
-    /// assigning it to NSStatusBarButton.
     private let defaultIcon: NSImage? = {
         guard let source = NSImage(named: "MenuBarIcon") else { return nil }
         let image = source.copy() as? NSImage ?? source
@@ -20,21 +15,23 @@ final class StatusItemController {
     }()
 
     private let workingIcon: NSImage? = {
-        guard let image = NSImage(systemSymbolName: "hourglass",
-                                  accessibilityDescription: "Working") else {
+        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium, scale: .medium)
+        guard let image = NSImage(systemSymbolName: "hourglass", accessibilityDescription: "Working")?
+            .withSymbolConfiguration(config)
+        else {
             return nil
         }
-        image.size = NSSize(width: 18, height: 18)
         image.isTemplate = true
         return image
     }()
 
     private let successIcon: NSImage? = {
-        guard let image = NSImage(systemSymbolName: "checkmark.circle.fill",
-                                  accessibilityDescription: "Done") else {
+        let config = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium, scale: .medium)
+        guard let image = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Done")?
+            .withSymbolConfiguration(config)
+        else {
             return nil
         }
-        image.size = NSSize(width: 18, height: 18)
         image.isTemplate = true
         return image
     }()
@@ -43,7 +40,7 @@ final class StatusItemController {
         self.item = statusItem
         self.item.isVisible = true
         if let button = self.item.button {
-            button.imageScaling = .scaleProportionallyDown
+            button.imageScaling = .scaleNone
             button.imagePosition = .imageOnly
             button.toolTip = "Plyph"
         }
@@ -73,7 +70,6 @@ final class StatusItemController {
         button?.toolTip = "Plyph"
     }
 
-    /// Opens the status item's menu (used when the action palette is disabled).
     func openMenu() {
         button?.performClick(nil)
     }
@@ -88,8 +84,6 @@ final class StatusItemController {
         }
     }
 
-    /// Never allow the app to become completely invisible if an asset fails to
-    /// load on a particular macOS build.
     private func useTextFallback() {
         button?.image = nil
         button?.imagePosition = .noImage

@@ -1,6 +1,5 @@
 import AppKit
 
-/// Preview window shown before replacing (when `preview-results` is on).
 @MainActor
 final class PreviewController: NSObject, NSWindowDelegate {
     private var panel: NSPanel?
@@ -45,11 +44,9 @@ final class PreviewController: NSObject, NSWindowDelegate {
         panel.toolbarStyle = .unified
         panel.delegate = self
 
-        // Content area inside the titled panel chrome.
         let content = NSView()
         content.autoresizingMask = [.width, .height]
 
-        // Wrap text in a scroll view
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
@@ -90,7 +87,6 @@ final class PreviewController: NSObject, NSWindowDelegate {
         removeMarkdown.controlSize = .small
         removeMarkdown.toolTip = "Convert common Markdown formatting to plain text"
 
-        // Wrap toggle button
         let wrap = NSButton(title: "Wrap", target: self, action: #selector(toggleWrap))
         wrap.setButtonType(.pushOnPushOff)
         wrap.bezelStyle = .rounded
@@ -98,7 +94,6 @@ final class PreviewController: NSObject, NSWindowDelegate {
         wrap.state = .on
         self.wrapButton = wrap
 
-        // Expand toggle
         let expand = NSButton(title: "", target: self, action: #selector(toggleExpand))
         expand.isBordered = false
         expand.imageScaling = .scaleProportionallyDown
@@ -107,13 +102,11 @@ final class PreviewController: NSObject, NSWindowDelegate {
             accessibilityDescription: "Expand preview")
         self.expandButton = expand
 
-        // Right-aligned accessory controls in a stack
         let accessory = NSStackView(views: [removeMarkdown, wrap, expand])
         accessory.orientation = .horizontal
         accessory.spacing = 8
         accessory.alignment = .centerY
 
-        // Accessory toolbar: placed in a thin bar below the title bar
         let accessoryBar = NSView()
         accessoryBar.translatesAutoresizingMaskIntoConstraints = false
         accessory.translatesAutoresizingMaskIntoConstraints = false
@@ -124,7 +117,6 @@ final class PreviewController: NSObject, NSWindowDelegate {
             accessoryBar.heightAnchor.constraint(equalToConstant: 30),
         ])
 
-        // Bottom action buttons
         let cancelBtn = NSButton(title: "Cancel", target: self, action: #selector(cancelClicked))
         cancelBtn.bezelStyle = .rounded
         cancelBtn.keyEquivalent = "\u{1b}"
@@ -142,7 +134,6 @@ final class PreviewController: NSObject, NSWindowDelegate {
         buttons.setHuggingPriority(.defaultHigh, for: .horizontal)
         buttons.translatesAutoresizingMaskIntoConstraints = false
 
-        // Separator above buttons
         let sep = NSBox()
         sep.boxType = .separator
         sep.translatesAutoresizingMaskIntoConstraints = false
@@ -289,8 +280,6 @@ final class PreviewController: NSObject, NSWindowDelegate {
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        // Dismiss only when the user genuinely leaves the preview. Do not fire
-        // Cancel as a side effect of Replace/Copy closing the panel.
         guard panel != nil, !finishing else { return }
         finishing = true
         close()

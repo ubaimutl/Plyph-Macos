@@ -1,8 +1,5 @@
 import AppKit
 
-/// Compact native input panel for the built-in Ask action. It is shown only
-/// after Plyph has captured the source selection, so taking keyboard focus here
-/// cannot destroy the browser/editor context needed for replacement.
 @MainActor
 final class AskInputController: NSObject, NSWindowDelegate, NSTextViewDelegate {
     private var panel: AskInputPanel?
@@ -35,8 +32,6 @@ final class AskInputController: NSObject, NSWindowDelegate, NSTextViewDelegate {
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false)
-        // Keep the width compact while allowing the instruction editor to grow
-        // vertically as the user writes or pastes a longer request.
         panel.minSize = size
         panel.maxSize = NSSize(width: size.width, height: 360)
         panel.isOpaque = false

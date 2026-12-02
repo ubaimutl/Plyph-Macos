@@ -7,7 +7,6 @@ enum BuiltInActionID: String, Codable, CaseIterable {
     case prompt
 }
 
-/// Stable persisted reference to either a built-in action or one custom action.
 struct ActionReference: Codable, Hashable, Identifiable {
     let rawValue: String
     var id: String { rawValue }

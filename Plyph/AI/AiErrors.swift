@@ -1,7 +1,5 @@
 import Foundation
 
-/// Domain errors surfaced to the user, with the same wording philosophy as the
-/// GNOME version (specific, actionable messages instead of generic failures).
 enum PromptError: LocalizedError {
     case noSelection
     case selectionCaptureFailed
@@ -66,10 +64,7 @@ enum PromptError: LocalizedError {
     }
 }
 
-/// Mapping of HTTP status codes and provider payloads to user-facing errors,
-/// ported from the GNOME `ai.js` `providerError()`.
 enum ProviderErrorMapper {
-    /// Extracts `error.message` (or a plain string `error`) from a provider payload.
     static func detail(from data: [String: Any]) -> String? {
         if let error = data["error"] as? [String: Any],
             let message = error["message"] as? String,
@@ -114,7 +109,6 @@ enum ProviderErrorMapper {
         }
     }
 
-    /// Maps network-layer failures to friendly messages (port of `networkError()`).
     static func networkError(_ error: Error) -> Error {
         let urlError = error as? URLError
         switch urlError?.code {

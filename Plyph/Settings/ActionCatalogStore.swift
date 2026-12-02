@@ -27,8 +27,6 @@ enum CatalogInstallResult: Equatable {
     case actionNotFound
 }
 
-/// Loads the offline catalog once, validates entries independently, and exposes
-/// installation helpers without coupling the UI to the bundled JSON source.
 final class ActionCatalogStore {
     static let shared = ActionCatalogStore(source: BundledActionCatalogSource())
 

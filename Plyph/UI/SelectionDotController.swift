@@ -1,19 +1,6 @@
 import AppKit
 import ApplicationServices
 
-/// Floating action indicator: a small non-activating panel that appears near the
-/// user's selection and, when clicked, opens the action palette.
-///
-/// Uses the same user-facing rules as PopClip without depending on clipboard state:
-/// 1. Monitors mouse-up events systemwide via global and local event monitors.
-/// 2. Suppresses popup when Command (⌘) modifier key is held during selection.
-/// 3. Detects and immediately suppresses for secure/password fields and excluded apps.
-/// 4. Discovers selection via focused, point-hit, and ancestor AX elements.
-/// 5. Requires a non-empty native range or verified WebKit/Chromium text-marker string.
-/// 6. Anchors to the selection endpoint when AX exposes it and otherwise to the
-///    mouse-up point that completed the selection.
-/// 7. Dismisses immediately upon keyboard typing (keyDown), scrolling (scrollWheel), or outside clicks.
-/// 8. Uses `.nonactivatingPanel` so key focus is never stolen from the active application.
 @MainActor
 final class SelectionDotController: NSObject {
 
@@ -23,9 +10,14 @@ final class SelectionDotController: NSObject {
     private var enabled = false
     private let toolbar = SelectionToolbarController()
     private var debounceTask: Task<Void, Never>?
-    private var onAction: ((ActionReference, NSRunningApplication?) -> Void)?
-    private var onMore: ((NSRunningApplication?, SelectionContext) -> Void)?
+    private var onAction: ((ActionReference, NSRunningApplication?, NSPoint, NSRect?) -> Void)?
+    private var onMore: ((NSRunningApplication?, SelectionContext, NSRect?) -> Void)?
+    var shouldSuppressToolbar: (() -> Bool)?
     private var mouseDownLocation: NSPoint?
+
+    private(set) var lastSelectionAnchor: NSPoint?
+    private(set) var lastSelectionRect: NSRect?
+    private(set) var lastSelectionTimestamp: Date?
 
     private var globalMouseUpMonitor: Any?
     private var localMouseUpMonitor: Any?
@@ -33,28 +25,109 @@ final class SelectionDotController: NSObject {
     private var localDismissMonitor: Any?
     private var workspaceObservers: [NSObjectProtocol] = []
 
-    // Apps where automatic selection UI is unsafe regardless of user settings.
     private static let protectedBundleIdentifiers: Set<String> = [
         "com.apple.loginwindow",
         "com.apple.screensaver.engine",
         "com.apple.systemuiserver",
+        "com.apple.spotlight",
+        "com.apple.securityagent",
+        "com.apple.passwords",
+        "com.apple.keychainaccess",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.dock",
+        "com.raycast.macos",
+        "com.runningwithcrayons.alfred",
+        "com.runningwithcrayons.alfred-3",
+        "com.runningwithcrayons.alfred-4",
+        "com.runningwithcrayons.alfred-5",
         "com.1password.1password",
         "com.1password.7",
         "com.bitwarden.desktop",
         "org.keepassxc.keepassxc",
-        "com.lastpass.lastpass"
+        "com.lastpass.lastpass",
     ]
+
+    private static let browserBundleIdentifiers: Set<String> = [
+        "com.apple.safari",
+        "com.apple.safaritechnologypreview",
+        "com.google.chrome",
+        "com.google.chrome.canary",
+        "com.google.chrome.beta",
+        "com.google.chrome.dev",
+        "org.chromium.chromium",
+        "com.brave.browser",
+        "com.brave.browser.beta",
+        "com.brave.browser.nightly",
+        "com.microsoft.edgemac",
+        "com.microsoft.edgemac.beta",
+        "com.microsoft.edgemac.dev",
+        "company.thebrowser.browser",
+        "company.thebrowser.dia",
+        "com.vivaldi.vivaldi",
+        "com.operasoftware.opera",
+        "com.operasoftware.operagx",
+        "org.mozilla.firefox",
+        "org.mozilla.firefoxdeveloperedition",
+        "org.mozilla.nightly",
+        "app.zen-browser.zen",
+        "org.mozilla.librewolf",
+        "one.ablaze.floorp",
+        "com.kagi.kagimacos",
+        "com.sigmaos.sigmaos.macos",
+    ]
+
+    private static let unsupportedControlRoles: Set<String> = [
+        "AXButton",
+        "AXCheckBox",
+        "AXRadioButton",
+        "AXPopUpButton",
+        "AXMenuButton",
+        "AXMenuItem",
+        "AXMenu",
+        "AXMenuBar",
+        "AXMenuBarItem",
+        "AXSlider",
+        "AXIncrementor",
+        "AXScrollBar",
+        "AXSplitter",
+        "AXTabGroup",
+        "AXToolbar",
+        "AXImage",
+        "AXProgressIndicator",
+        "AXColorWell",
+        "AXDisclosureTriangle",
+        "AXDateField",
+        "AXDockItem",
+    ]
+
+    private static let suppressedChromeIdentifiers: [String] = [
+        "urlbar-input",
+        "urlbar",
+        "searchbar",
+        "findbar-textbox",
+        "web_browser_address_and_search_field",
+        "addressandsearchfield",
+        "omnibox",
+        "locationbar",
+        "saveasnametextfield",
+        "nsnavpanel",
+    ]
+
+    private var isSuppressedByOverlay: Bool {
+        shouldSuppressToolbar?() == true || ActionPaletteController.shared.isOpen
+    }
 
     // MARK: - Public
 
     func start(
-        onAction: @escaping (ActionReference, NSRunningApplication?) -> Void,
-        onMore: @escaping (NSRunningApplication?, SelectionContext) -> Void
+        onAction: @escaping (ActionReference, NSRunningApplication?, NSPoint, NSRect?) -> Void,
+        onMore: @escaping (NSRunningApplication?, SelectionContext, NSRect?) -> Void
     ) {
-        guard !enabled else { return }
-        enabled = true
         self.onAction = onAction
         self.onMore = onMore
+        guard !enabled else { return }
+        enabled = true
         installMonitors()
     }
 
@@ -65,42 +138,86 @@ final class SelectionDotController: NSObject {
         hideDot()
     }
 
+    func hideToolbar() {
+        hideDot()
+    }
+
+    func currentSelectionScreenRect(for app: NSRunningApplication?) -> NSRect? {
+        let element: AXUIElement?
+        if let app {
+            let appEl = AXUIElementCreateApplication(app.processIdentifier)
+            var ref: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appEl, kAXFocusedUIElementAttribute as CFString, &ref) == .success,
+               let ref
+            {
+                element = unsafeBitCast(ref, to: AXUIElement.self)
+            } else {
+                element = AXElement.focusedElement()
+            }
+        } else {
+            element = AXElement.focusedElement()
+        }
+        guard let element else { return recentSelectionRectIfFresh() }
+
+        let mainDisplayHeight = CGDisplayBounds(CGMainDisplayID()).height
+        if let rect = selectionRect(in: element, mainDisplayHeight: mainDisplayHeight) {
+            return rect
+        }
+        return recentSelectionRectIfFresh()
+    }
+
+    private func recentSelectionRectIfFresh() -> NSRect? {
+        guard let ts = lastSelectionTimestamp, Date().timeIntervalSince(ts) < 6.0 else { return nil }
+        return lastSelectionRect
+    }
+
     // MARK: - Event Monitoring
 
     private func installMonitors() {
         guard globalMouseUpMonitor == nil else { return }
 
-        // 1. Mouse Up Monitor (Selection Completed)
         globalMouseUpMonitor = NSEvent.addGlobalMonitorForEvents(
             matching: [.leftMouseUp]
         ) { [weak self] event in
             guard let self else { return }
-            // PopClip Rule: Suppress if Command key is held down during selection
             if event.modifierFlags.contains(.command) {
-                Task { @MainActor in self.hideDot() }
+                Task { @MainActor in
+                    self.mouseDownLocation = nil
+                    self.hideDot()
+                }
                 return
             }
             let loc = NSEvent.mouseLocation
             let clickCount = event.clickCount
+            let shiftPressed = event.modifierFlags.contains(.shift)
             Task { @MainActor in
+                if self.isSuppressedByOverlay {
+                    self.mouseDownLocation = nil
+                    self.hideDot()
+                    return
+                }
                 if self.toolbar.isShowingActionStatus {
                     self.mouseDownLocation = nil
                     return
                 }
-                // The toolbar expands on mouse-down. Ignore the matching mouse-up
-                // so it is not mistaken for a newly completed text selection.
                 if self.toolbar.isVisible, self.toolbar.frame.contains(loc) {
                     self.mouseDownLocation = nil
                     return
                 }
 
                 let dragged = self.mouseDownLocation.map {
-                    self.distanceSquared(from: $0, to: loc) >= 9
+                    self.distanceSquared(from: $0, to: loc) >= 16
                 } ?? false
                 self.mouseDownLocation = nil
+
+                let selectionGesture = dragged || clickCount >= 2 || shiftPressed
+                guard selectionGesture else {
+                    self.hideDot()
+                    return
+                }
                 self.scheduleCheck(
                     mouseLocation: loc,
-                    selectionGesture: dragged || clickCount >= 2)
+                    selectionGesture: selectionGesture)
             }
         }
 
@@ -108,35 +225,12 @@ final class SelectionDotController: NSObject {
             matching: [.leftMouseUp]
         ) { [weak self] event in
             guard let self else { return event }
-            if event.modifierFlags.contains(.command) {
-                Task { @MainActor in self.hideDot() }
-                return event
-            }
-            let loc = NSEvent.mouseLocation
-            let clickCount = event.clickCount
             Task { @MainActor in
-                if self.toolbar.isShowingActionStatus {
-                    self.mouseDownLocation = nil
-                    return
-                }
-                // Keep interactions with our panel out of selection detection.
-                if self.toolbar.isVisible, self.toolbar.frame.contains(loc) {
-                    self.mouseDownLocation = nil
-                    return
-                }
-
-                let dragged = self.mouseDownLocation.map {
-                    self.distanceSquared(from: $0, to: loc) >= 9
-                } ?? false
                 self.mouseDownLocation = nil
-                self.scheduleCheck(
-                    mouseLocation: loc,
-                    selectionGesture: dragged || clickCount >= 2)
             }
             return event
         }
 
-        // 2. Dismiss Monitors: Instant dismissal on typing, scrolling, or outside clicks (PopClip standard)
         let dismissMask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .scrollWheel]
 
         globalDismissMonitor = NSEvent.addGlobalMonitorForEvents(matching: dismissMask) { [weak self] event in
@@ -151,9 +245,11 @@ final class SelectionDotController: NSObject {
                 return
             }
             if self.toolbar.isShowingActionStatus { return }
-            if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown {
+            if event.type == .leftMouseDown || event.type == .rightMouseDown
+                || event.type == .otherMouseDown || event.type == .scrollWheel
+            {
                 let mouseLoc = NSEvent.mouseLocation
-                if self.toolbar.frame.contains(mouseLoc) {
+                if self.toolbar.frame.contains(mouseLoc) || ActionPaletteController.shared.contains(screenPoint: mouseLoc) {
                     return
                 }
             }
@@ -172,9 +268,11 @@ final class SelectionDotController: NSObject {
                 return event
             }
             if self.toolbar.isShowingActionStatus { return event }
-            if event.type == .leftMouseDown || event.type == .rightMouseDown || event.type == .otherMouseDown {
+            if event.type == .leftMouseDown || event.type == .rightMouseDown
+                || event.type == .otherMouseDown || event.type == .scrollWheel
+            {
                 let mouseLoc = NSEvent.mouseLocation
-                if self.toolbar.frame.contains(mouseLoc) {
+                if self.toolbar.frame.contains(mouseLoc) || ActionPaletteController.shared.contains(screenPoint: mouseLoc) {
                     return event
                 }
             }
@@ -182,7 +280,6 @@ final class SelectionDotController: NSObject {
             return event
         }
 
-        // 3. Workspace Observers: Dismiss on app switch or deactivate
         let nc = NSWorkspace.shared.notificationCenter
         let obs1 = nc.addObserver(
             forName: NSWorkspace.didDeactivateApplicationNotification,
@@ -232,9 +329,12 @@ final class SelectionDotController: NSObject {
 
     private func scheduleCheck(mouseLocation: NSPoint, selectionGesture: Bool) {
         debounceTask?.cancel()
+        guard !isSuppressedByOverlay else {
+            hideDot()
+            return
+        }
         debounceTask = Task { [weak self] in
             guard let self else { return }
-            // 180 ms debounce gives the target application time to commit the selection range
             try? await Task.sleep(nanoseconds: 180_000_000)
             guard !Task.isCancelled else { return }
             self.evaluateCurrentSelection(
@@ -249,11 +349,22 @@ final class SelectionDotController: NSObject {
         mouseLocation: NSPoint,
         selectionGesture: Bool
     ) {
+        guard !isSuppressedByOverlay else {
+            hideDot()
+            return
+        }
+        guard selectionGesture else {
+            hideDot()
+            return
+        }
         guard let frontApp = NSWorkspace.shared.frontmostApplication else { return }
-        if frontApp.processIdentifier == ProcessInfo.processInfo.processIdentifier { return }
+        if frontApp.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            hideDot()
+            return
+        }
 
-        // Exclusion Rule 1: Excluded system / password manager apps
-        if let bundleID = frontApp.bundleIdentifier {
+        let bundleID = frontApp.bundleIdentifier
+        if let bundleID {
             if Self.protectedBundleIdentifiers.contains(bundleID.lowercased()) {
                 hideDot()
                 return
@@ -264,7 +375,6 @@ final class SelectionDotController: NSObject {
             }
         }
 
-        // Element Discovery: Stage 1 - Focused Element
         let appElement = AXUIElementCreateApplication(frontApp.processIdentifier)
         var element: AXUIElement?
         var focusedRef: CFTypeRef?
@@ -278,7 +388,6 @@ final class SelectionDotController: NSObject {
             element = AXElement.focusedElement()
         }
 
-        // Element Discovery: Stage 2 - Element at mouse position (fallback for WebAreas / complex trees)
         var hitElement: AXUIElement?
         let systemWide = AXUIElementCreateSystemWide()
         let mainDisplayHeight = CGDisplayBounds(CGMainDisplayID()).height
@@ -286,11 +395,8 @@ final class SelectionDotController: NSObject {
         _ = AXUIElementCopyElementAtPosition(
             systemWide, Float(mouseLocation.x), Float(axY), &hitElement)
 
-        // Web content commonly exposes the selection on an ancestor WebArea
-        // rather than the leaf returned by hit-testing.
         let candidates = selectionCandidates(focused: element, hit: hitElement)
 
-        // Exclusion Rule 2: Password / Secure Text Fields (PopClip Security Rule)
         for candidate in candidates {
             if isSecureField(element: candidate) {
                 hideDot()
@@ -298,9 +404,7 @@ final class SelectionDotController: NSObject {
             }
         }
 
-        // Selection Verification across candidates
         var selectedElement: AXUIElement?
-
         for candidate in candidates {
             if hasNonEmptySelection(in: candidate) {
                 selectedElement = candidate
@@ -313,10 +417,22 @@ final class SelectionDotController: NSObject {
             return
         }
 
-        // A selection may stay active while the user clicks a toolbar, image,
-        // or other control. Do not resurrect the button for that stale range.
-        // A nearby AX range proves that this mouse-up belongs to the selection;
-        // drag and multi-click gestures cover apps that expose text but no bounds.
+        if shouldSuppressForElement(selectedElement, hitElement: hitElement, bundleIdentifier: bundleID) {
+            hideDot()
+            return
+        }
+
+        let resolvedText = selectedText(in: selectedElement)
+        if let resolvedText {
+            guard Self.isMeaningfulSelection(resolvedText) else {
+                hideDot()
+                return
+            }
+        } else if selectionRangeLength(in: selectedElement) < 2 {
+            hideDot()
+            return
+        }
+
         let proximity = selectionProximity(
             to: mouseLocation,
             in: selectedElement,
@@ -326,19 +442,226 @@ final class SelectionDotController: NSObject {
             return
         }
 
-        let anchor = selectionAnchor(
-            element: selectedElement,
-            mainDisplayHeight: mainDisplayHeight,
-            mouseLocation: mouseLocation) ?? mouseLocation
+        let rect = selectionRect(in: selectedElement, mainDisplayHeight: mainDisplayHeight)
+        let anchor: NSPoint
+        if SettingsStore.shared.floatingToolbarPosition == "cursor" {
+            anchor = mouseLocation
+        } else {
+            anchor = selectionAnchor(
+                element: selectedElement,
+                mainDisplayHeight: mainDisplayHeight,
+                mouseLocation: mouseLocation) ?? mouseLocation
+        }
+
+        lastSelectionAnchor = anchor
+        lastSelectionRect = rect
+        lastSelectionTimestamp = Date()
+
         let context = SelectionContext(
-            text: selectedText(in: selectedElement) ?? "",
-            bundleIdentifier: frontApp.bundleIdentifier,
+            text: resolvedText ?? "",
+            bundleIdentifier: bundleID,
             isEditable: isEditable(element: selectedElement))
         showDot(
             near: anchor,
+            selectionRect: rect,
             on: screen(containing: mouseLocation),
             context: context,
             targetApp: frontApp)
+    }
+
+    // MARK: - Selection Heuristics
+
+    static func isMeaningfulSelection(_ rawText: String) -> Bool {
+        let strippedScalars = rawText.unicodeScalars.filter { scalar in
+            switch scalar.value {
+            case 0xFFFC, 0xFFFD, // Object replacement / inline attachments
+                 0x200B, 0x200C, 0x200D, 0x2060, 0xFEFF, 0x00AD:
+                return false
+            default:
+                return !CharacterSet.controlCharacters.contains(scalar)
+                    || scalar == "\n" || scalar == "\r" || scalar == "\t"
+            }
+        }
+        let cleaned = String(String.UnicodeScalarView(strippedScalars))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard cleaned.count >= 2 else { return false }
+
+        var letterCount = 0
+        for scalar in cleaned.unicodeScalars {
+            if CharacterSet.letters.contains(scalar) {
+                letterCount += 1
+                if letterCount >= 2 { return true }
+            }
+        }
+        return false
+    }
+
+    static func shouldSuppressFieldMetadata(
+        bundleIdentifier: String?,
+        role: String?,
+        subrole: String?,
+        identifier: String?,
+        description: String?,
+        placeholder: String?,
+        inWebArea: Bool,
+        inToolbar: Bool,
+        inFileBrowser: Bool
+    ) -> Bool {
+        let bundle = bundleIdentifier?.lowercased() ?? ""
+        let roleStr = role ?? ""
+        let subroleStr = subrole ?? ""
+        let idLower = identifier?.lowercased() ?? ""
+        let descLower = description?.lowercased() ?? ""
+        let placeholderLower = placeholder?.lowercased() ?? ""
+
+        if roleStr == "AXSecureTextField" || subroleStr == "AXSecureTextField" {
+            return true
+        }
+        if Self.unsupportedControlRoles.contains(roleStr) {
+            return true
+        }
+
+        if !idLower.isEmpty,
+           Self.suppressedChromeIdentifiers.contains(where: { idLower.contains($0) })
+        {
+            return true
+        }
+
+        if Self.browserBundleIdentifiers.contains(bundle), !inWebArea {
+            return true
+        }
+
+        if bundle == "com.apple.finder" {
+            if inFileBrowser || inToolbar
+                || roleStr == "AXSearchField" || subroleStr == "AXSearchField"
+                || roleStr == "AXTextField" || roleStr == "AXOutline"
+                || roleStr == "AXBrowser" || roleStr == "AXList"
+                || roleStr == "AXIcon" || roleStr == "AXTable"
+            {
+                return true
+            }
+        }
+
+        if !inWebArea {
+            if roleStr == "AXSearchField" || subroleStr == "AXSearchField" {
+                return true
+            }
+            if inFileBrowser && (roleStr == "AXTextField" || roleStr == "AXComboBox" || roleStr == "AXStaticText") {
+                return true
+            }
+            if inToolbar && (roleStr == "AXTextField" || roleStr == "AXComboBox") {
+                return true
+            }
+            if roleStr == "AXComboBox" {
+                return true
+            }
+            if roleStr == "AXTextField" {
+                let combinedHint = descLower + " " + placeholderLower
+                let chromeHints = [
+                    "address and search",
+                    "address bar",
+                    "search or enter",
+                    "search files",
+                    "find in page",
+                ]
+                if chromeHints.contains(where: { combinedHint.contains($0) }) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    private func shouldSuppressForElement(
+        _ element: AXUIElement,
+        hitElement: AXUIElement?,
+        bundleIdentifier: String?
+    ) -> Bool {
+        let role = axStringAttribute(element, kAXRoleAttribute as CFString)
+        let subrole = axStringAttribute(element, kAXSubroleAttribute as CFString)
+        let identifier = axStringAttribute(element, kAXIdentifierAttribute as CFString)
+        let description = axStringAttribute(element, kAXDescriptionAttribute as CFString)
+        let placeholder = axStringAttribute(element, "AXPlaceholderValue" as CFString)
+
+        var inWebArea = AXElement.hasAttribute(element, "AXDOMClassList")
+            || AXElement.hasAttribute(element, "AXDOMIdentifier")
+        var inToolbar = false
+        var inFileBrowser = false
+        var matchedChromeIdentifier = false
+
+        var current: AXUIElement? = element
+        var depth = 0
+        while let node = current, depth < 64 {
+            let nodeRole = axStringAttribute(node, kAXRoleAttribute as CFString) ?? ""
+            if nodeRole == "AXWebArea" {
+                inWebArea = true
+                break
+            }
+            if depth < 8 {
+                if nodeRole == "AXToolbar" || nodeRole == "AXMenuBar" || nodeRole == "AXTabGroup" {
+                    inToolbar = true
+                }
+                if nodeRole == "AXOutline" || nodeRole == "AXBrowser" || nodeRole == "AXIcon" {
+                    inFileBrowser = true
+                }
+            }
+            if depth < 4, let nodeID = axStringAttribute(node, kAXIdentifierAttribute as CFString)?.lowercased() {
+                if Self.suppressedChromeIdentifiers.contains(where: { nodeID.contains($0) }) {
+                    matchedChromeIdentifier = true
+                }
+            }
+            var parentRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(node, kAXParentAttribute as CFString, &parentRef) == .success,
+               let parentRef
+            {
+                current = unsafeBitCast(parentRef, to: AXUIElement.self)
+            } else {
+                current = nil
+            }
+            depth += 1
+        }
+
+        if matchedChromeIdentifier {
+            return true
+        }
+
+        if let hitElement,
+           let hitRole = axStringAttribute(hitElement, kAXRoleAttribute as CFString),
+           Self.unsupportedControlRoles.contains(hitRole),
+           !inWebArea
+        {
+            return true
+        }
+
+        return Self.shouldSuppressFieldMetadata(
+            bundleIdentifier: bundleIdentifier,
+            role: role,
+            subrole: subrole,
+            identifier: identifier,
+            description: description,
+            placeholder: placeholder,
+            inWebArea: inWebArea,
+            inToolbar: inToolbar,
+            inFileBrowser: inFileBrowser)
+    }
+
+    private func axStringAttribute(_ element: AXUIElement, _ attribute: CFString) -> String? {
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, attribute, &ref) == .success else { return nil }
+        return ref as? String
+    }
+
+    private func selectionRangeLength(in element: AXUIElement) -> Int {
+        var rangeRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(
+            element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+           let rangeRef,
+           let range = cfRange(from: rangeRef)
+        {
+            return range.length
+        }
+        return 0
     }
 
     private func selectionCandidates(
@@ -385,9 +708,6 @@ final class SelectionDotController: NSObject {
             return true
         }
 
-        // A text-marker range object can represent only a caret. Asking the AX
-        // provider for the range's string distinguishes that from real selected
-        // text and avoids the old random-popup false positive.
         var markerRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(
             element, "AXSelectedTextMarkerRange" as CFString, &markerRef) == .success,
@@ -445,8 +765,6 @@ final class SelectionDotController: NSObject {
         return false
     }
 
-    // MARK: - Security / Password Detection
-
     private func isSecureField(element: AXUIElement) -> Bool {
         var roleRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success,
@@ -465,16 +783,7 @@ final class SelectionDotController: NSObject {
         return false
     }
 
-    // MARK: - Systemwide Selection Geometry
-
-    /// Returns nil when the application exposes selected text but no selection
-    /// geometry. That is different from false, which means AX gave us bounds
-    /// and they prove the click occurred elsewhere.
-    private func selectionProximity(
-        to point: NSPoint,
-        in element: AXUIElement,
-        mainDisplayHeight: CGFloat
-    ) -> Bool? {
+    private func selectionRect(in element: AXUIElement, mainDisplayHeight: CGFloat) -> NSRect? {
         var rangeRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(
             element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
@@ -484,7 +793,7 @@ final class SelectionDotController: NSObject {
                 parameterizedAttribute: kAXBoundsForRangeParameterizedAttribute as CFString,
                 in: element,
                 mainDisplayHeight: mainDisplayHeight) {
-            return rect.insetBy(dx: -60, dy: -45).contains(point)
+            return rect
         }
 
         var markerRef: CFTypeRef?
@@ -496,6 +805,17 @@ final class SelectionDotController: NSObject {
                 parameterizedAttribute: "AXBoundsForTextMarkerRange" as CFString,
                 in: element,
                 mainDisplayHeight: mainDisplayHeight) {
+            return rect
+        }
+        return nil
+    }
+
+    private func selectionProximity(
+        to point: NSPoint,
+        in element: AXUIElement,
+        mainDisplayHeight: CGFloat
+    ) -> Bool? {
+        if let rect = selectionRect(in: element, mainDisplayHeight: mainDisplayHeight) {
             return rect.insetBy(dx: -60, dy: -45).contains(point)
         }
         return nil
@@ -520,9 +840,6 @@ final class SelectionDotController: NSObject {
         mainDisplayHeight: CGFloat,
         mouseLocation: NSPoint
     ) -> NSPoint? {
-        // Native Cocoa: ask for the first and last selected glyph rather than
-        // the union of a multi-line selection. Pick the endpoint nearest the
-        // mouse-up position so reverse selections are handled correctly.
         var rangeRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(
             element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
@@ -543,10 +860,6 @@ final class SelectionDotController: NSObject {
             }
         }
 
-        // WebKit/Chromium usually return the union of every selected line.
-        // Use it only when it describes a compact selection near the release
-        // point; for multi-line/container bounds the mouse-up point is the
-        // reliable active endpoint.
         var markerRangeRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(
             element, "AXSelectedTextMarkerRange" as CFString, &markerRangeRef) == .success,
@@ -630,31 +943,34 @@ final class SelectionDotController: NSObject {
         }
     }
 
-    // MARK: - Dot Panel UI & Clamping
-
     private func showDot(
         near anchor: NSPoint,
+        selectionRect: NSRect?,
         on screen: NSScreen?,
         context: SelectionContext,
         targetApp: NSRunningApplication?
     ) {
-        let actions = SettingsStore.shared.resolvedQuickActions(for: context)
+        let settings = SettingsStore.shared
+        let actions = settings.resolvedQuickActions(for: context)
+        let allActions = ActionCatalog.all(settings: settings)
+            .filter { $0.isVisible(in: context) }
         toolbar.show(
             near: anchor,
+            selectionRect: selectionRect,
             on: screen,
             actions: actions,
+            allActions: allActions,
             onAction: { [weak self] reference in
                 guard let self else { return }
-                if SettingsStore.shared.pointerFeedback {
+                if reference == .ask {
+                    self.toolbar.hide()
+                } else if SettingsStore.shared.pointerFeedback {
                     self.toolbar.beginAction(reference)
                     FeedbackHUD.shared.attach(to: self.toolbar)
                 } else {
                     self.toolbar.hide()
                 }
-                self.onAction?(reference, targetApp)
-            },
-            onMore: { [weak self] in
-                self?.onMore?(targetApp, context)
+                self.onAction?(reference, targetApp, anchor, selectionRect)
             })
     }
 

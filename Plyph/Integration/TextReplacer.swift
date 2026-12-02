@@ -2,12 +2,6 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-/// Replaces the original selection in the target app.
-///
-/// Native AppKit controls are replaced through Accessibility. Browser/web
-/// content is routed through clipboard + System Events because browser AX
-/// bridges can report successful AXSelectedText writes without changing the DOM.
-/// Detailed diagnostics are written to ~/Library/Logs/Plyph/debug.log.
 enum TextReplacer {
     @discardableResult
     static func replace(
@@ -25,8 +19,10 @@ enum TextReplacer {
             session: debugSession)
 
         if let targetApp {
+            let wasAlreadyActive = NSWorkspace.shared.frontmostApplication?.processIdentifier
+                == targetApp.processIdentifier
             PlyphDebug.log(
-                "Activating target app; before frontmost={\(PlyphDebug.frontmostSummary())}",
+                "Activating target app; wasAlreadyActive=\(wasAlreadyActive) before frontmost={\(PlyphDebug.frontmostSummary())}",
                 session: debugSession)
             targetApp.activate(options: [.activateIgnoringOtherApps])
             await waitForApp(targetApp, timeout: 1.5)
@@ -34,10 +30,7 @@ enum TextReplacer {
                 "Activation wait finished; frontmost={\(PlyphDebug.frontmostSummary())}",
                 session: debugSession)
 
-            // Do not force browser/web-content window focus through AX. The
-            // webpage editor owns its responder state and System Events only
-            // needs the target application to remain frontmost.
-            if !browserLike && !sourceInWebArea {
+            if !browserLike && !sourceInWebArea && !wasAlreadyActive {
                 let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
                 var mainWindowRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(
@@ -58,7 +51,7 @@ enum TextReplacer {
             }
 
             try? await Task.sleep(
-                nanoseconds: (browserLike || sourceInWebArea) ? 120_000_000 : 200_000_000)
+                nanoseconds: (browserLike || sourceInWebArea) ? 120_000_000 : 160_000_000)
         }
 
         let modifiersReleased = await KeyPoster.waitModifiersReleased()
@@ -74,9 +67,7 @@ enum TextReplacer {
             throw PromptError.releaseShortcutKeys
         }
 
-        // Browsers and AXWebArea descendants must bypass direct AX writes and
-        // AXTextOperation. Safari and Chrome both proved that those APIs can
-        // report success while leaving the webpage unchanged.
+        // Web views can report AX write success without updating the DOM.
         if webContent {
             return await pasteWebContent(
                 text,
@@ -85,56 +76,43 @@ enum TextReplacer {
                 debugSession: debugSession)
         }
 
-        // Tier 1: direct AX replacement for actual native AppKit controls.
         if let sourceElement {
-            let settable = AXElement.selectedTextSettable(sourceElement)
-            PlyphDebug.log(
-                "Tier1/source settable=\(settable) element={\(PlyphDebug.elementSummary(sourceElement))}",
-                session: debugSession)
-            if settable {
-                let success = AXElement.setSelectedText(sourceElement, to: text)
-                PlyphDebug.log(
-                    "Tier1/source setSelectedText success=\(success)",
-                    session: debugSession)
-                if success {
-                    ClipboardStore.restore(snapshot)
-                    PlyphDebug.log("REPLACE END via Tier1/source", session: debugSession)
-                    return true
-                }
+            if tryVerifiedAXReplace(
+                on: sourceElement,
+                to: text,
+                label: "Tier1/source",
+                debugSession: debugSession)
+            {
+                ClipboardStore.restore(snapshot)
+                PlyphDebug.log("REPLACE END via Tier1/source", session: debugSession)
+                return true
             }
         } else {
             PlyphDebug.log("Tier1/source skipped: sourceElement=nil", session: debugSession)
         }
 
         if let currentFocused {
-            let settable = AXElement.selectedTextSettable(currentFocused)
-            PlyphDebug.log(
-                "Tier1/focused settable=\(settable) element={\(PlyphDebug.elementSummary(currentFocused))}",
-                session: debugSession)
-            if settable {
-                let success = AXElement.setSelectedText(currentFocused, to: text)
-                PlyphDebug.log(
-                    "Tier1/focused setSelectedText success=\(success)",
-                    session: debugSession)
-                if success {
-                    ClipboardStore.restore(snapshot)
-                    PlyphDebug.log("REPLACE END via Tier1/focused", session: debugSession)
-                    return true
-                }
+            if tryVerifiedAXReplace(
+                on: currentFocused,
+                to: text,
+                label: "Tier1/focused",
+                debugSession: debugSession)
+            {
+                ClipboardStore.restore(snapshot)
+                PlyphDebug.log("REPLACE END via Tier1/focused", session: debugSession)
+                return true
             }
         } else {
             PlyphDebug.log("Tier1/focused skipped: system focused element=nil", session: debugSession)
         }
 
-        // Compatibility tiers for non-web controls that do not support direct AX.
         if let sourceElement {
-            let webKitSuccess = AXElement.performWebKitTextOperationReplace(
-                element: sourceElement,
-                text: text)
-            PlyphDebug.log(
-                "Tier1.5/source AXTextOperation success=\(webKitSuccess)",
-                session: debugSession)
-            if webKitSuccess {
+            if tryVerifiedWebKitOperation(
+                on: sourceElement,
+                to: text,
+                label: "Tier1.5/source",
+                debugSession: debugSession)
+            {
                 ClipboardStore.restore(snapshot)
                 PlyphDebug.log("REPLACE END via Tier1.5/source", session: debugSession)
                 return true
@@ -142,49 +120,59 @@ enum TextReplacer {
         }
 
         if let element = AXElement.focusedElement() {
-            let webKitSuccess = AXElement.performWebKitTextOperationReplace(
-                element: element,
-                text: text)
-            PlyphDebug.log(
-                "Tier1.5/focused AXTextOperation success=\(webKitSuccess)",
-                session: debugSession)
-            if webKitSuccess {
+            if tryVerifiedWebKitOperation(
+                on: element,
+                to: text,
+                label: "Tier1.5/focused",
+                debugSession: debugSession)
+            {
                 ClipboardStore.restore(snapshot)
                 PlyphDebug.log("REPLACE END via Tier1.5/focused", session: debugSession)
                 return true
             }
         }
 
+        let originalClipboard = snapshot ?? ClipboardStore.snapshot()
         ClipboardStore.write(text)
         let writtenCount = ClipboardStore.changeCount
         PlyphDebug.log(
             "Non-web clipboard write count=\(writtenCount) len=\(ClipboardStore.currentString().count)",
             session: debugSession)
-        try? await Task.sleep(nanoseconds: 50_000_000)
+        try? await Task.sleep(nanoseconds: 60_000_000)
 
-        var pastedViaMenu = false
+        var dispatched = false
         if let targetApp {
-            pastedViaMenu = await AXMenuAction.performPaste(in: targetApp)
+            dispatched = await AXMenuAction.performPaste(in: targetApp)
         }
         PlyphDebug.log(
-            "Non-web AX menu paste reported=\(pastedViaMenu)",
+            "Non-web AX menu paste reported=\(dispatched)",
             session: debugSession)
 
-        if !pastedViaMenu {
-            let dispatched = KeyPoster.postPaste(
-                to: targetApp,
+        if !dispatched {
+            dispatched = KeyPoster.postPasteUsingSystemEvents(debugSession: debugSession)
+            PlyphDebug.log(
+                "Non-web System Events paste dispatch=\(dispatched)",
+                session: debugSession)
+        }
+        if !dispatched {
+            dispatched = KeyPoster.postPaste(
+                to: nil,
                 debugSession: debugSession)
             PlyphDebug.log(
-                "Non-web keyboard paste dispatch=\(dispatched)",
+                "Non-web CGEvent paste dispatch=\(dispatched)",
                 session: debugSession)
         }
 
         try? await Task.sleep(nanoseconds: 700_000_000)
-        if snapshot != nil && ClipboardStore.changeCount == writtenCount {
-            ClipboardStore.restore(snapshot)
+        if ClipboardStore.changeCount == writtenCount {
+            if let originalClipboard {
+                ClipboardStore.restore(originalClipboard)
+            } else {
+                ClipboardStore.clear()
+            }
         }
-        PlyphDebug.log("REPLACE END non-web fallback", session: debugSession)
-        return true
+        PlyphDebug.log("REPLACE END non-web fallback dispatched=\(dispatched)", session: debugSession)
+        return dispatched
     }
 
     static func sendUndo(to targetApp: NSRunningApplication?) async {
@@ -199,8 +187,6 @@ enum TextReplacer {
         targetApp: NSRunningApplication?,
         debugSession: String
     ) async -> Bool {
-        // Capture the current clipboard here even when selection capture used AX
-        // and therefore did not already create a snapshot.
         let originalClipboard = snapshot ?? ClipboardStore.snapshot()
         let originalWasEmpty = originalClipboard == nil
         let beforeWriteCount = ClipboardStore.changeCount
@@ -220,10 +206,18 @@ enum TextReplacer {
             "WEB BEFORE System Events paste target={\(PlyphDebug.appSummary(targetApp))} frontmost={\(PlyphDebug.frontmostSummary())} focused={\(PlyphDebug.elementSummary(AXElement.focusedElement()))}",
             session: debugSession)
 
-        let dispatched = KeyPoster.postPasteUsingSystemEvents(debugSession: debugSession)
+        var dispatched = KeyPoster.postPasteUsingSystemEvents(debugSession: debugSession)
         PlyphDebug.log(
             "WEB System Events dispatch returned=\(dispatched)",
             session: debugSession)
+        if !dispatched, let targetApp {
+            dispatched = await AXMenuAction.performPaste(in: targetApp)
+            PlyphDebug.log("WEB AX menu paste fallback returned=\(dispatched)", session: debugSession)
+        }
+        if !dispatched {
+            dispatched = KeyPoster.postPaste(to: nil, debugSession: debugSession)
+            PlyphDebug.log("WEB CGEvent fallback returned=\(dispatched)", session: debugSession)
+        }
 
         try? await Task.sleep(nanoseconds: 700_000_000)
         PlyphDebug.log(
@@ -259,11 +253,95 @@ enum TextReplacer {
         return markers.contains { bundleID.contains($0) }
     }
 
+    private static func tryVerifiedAXReplace(
+        on element: AXUIElement,
+        to text: String,
+        label: String,
+        debugSession: String
+    ) -> Bool {
+        let settable = AXElement.selectedTextSettable(element)
+        PlyphDebug.log(
+            "\(label) settable=\(settable) element={\(PlyphDebug.elementSummary(element))}",
+            session: debugSession)
+        guard settable else { return false }
+
+        let beforeValue = AXElement.valueString(of: element)
+        let beforeSelected = AXElement.selectedText(of: element)
+        let success = AXElement.setSelectedText(element, to: text)
+        PlyphDebug.log("\(label) setSelectedText success=\(success)", session: debugSession)
+        guard success else { return false }
+
+        return verifyAXMutation(
+            on: element,
+            beforeValue: beforeValue,
+            beforeSelected: beforeSelected,
+            replacement: text,
+            label: label,
+            debugSession: debugSession)
+    }
+
+    private static func tryVerifiedWebKitOperation(
+        on element: AXUIElement,
+        to text: String,
+        label: String,
+        debugSession: String
+    ) -> Bool {
+        let beforeValue = AXElement.valueString(of: element)
+        let beforeSelected = AXElement.selectedText(of: element)
+        let success = AXElement.performWebKitTextOperationReplace(element: element, text: text)
+        PlyphDebug.log("\(label) AXTextOperation success=\(success)", session: debugSession)
+        guard success else { return false }
+
+        return verifyAXMutation(
+            on: element,
+            beforeValue: beforeValue,
+            beforeSelected: beforeSelected,
+            replacement: text,
+            label: label,
+            debugSession: debugSession)
+    }
+
+    private static func verifyAXMutation(
+        on element: AXUIElement,
+        beforeValue: String?,
+        beforeSelected: String?,
+        replacement: String,
+        label: String,
+        debugSession: String
+    ) -> Bool {
+        if let beforeSelected, beforeSelected == replacement {
+            return true
+        }
+        let afterValue = AXElement.valueString(of: element)
+        let afterSelected = AXElement.selectedText(of: element)
+
+        if let beforeValue, let afterValue, beforeValue == afterValue {
+            PlyphDebug.log(
+                "\(label) reported success but AXValue unchanged (len=\(beforeValue.count)); falling back to paste",
+                session: debugSession)
+            return false
+        }
+        if let beforeSelected, !beforeSelected.isEmpty,
+           let afterSelected, afterSelected == beforeSelected
+        {
+            PlyphDebug.log(
+                "\(label) reported success but AXSelectedText unchanged (len=\(beforeSelected.count)); falling back to paste",
+                session: debugSession)
+            return false
+        }
+        return true
+    }
+
     private static func isInsideWebArea(_ element: AXUIElement) -> Bool {
         var current: AXUIElement? = element
-        for _ in 0..<20 {
+        for _ in 0..<120 {
             guard let node = current else { return false }
             if role(of: node) == "AXWebArea" {
+                return true
+            }
+            if AXElement.hasAttribute(node, "AXDOMClassList")
+                || AXElement.hasAttribute(node, "AXDOMIdentifier")
+            {
                 return true
             }
 

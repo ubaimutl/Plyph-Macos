@@ -1,8 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Click-to-record shortcut field, mirroring the GNOME shortcut dialog
-/// ("Press a key combination. Backspace clears it; Escape cancels.").
 struct ShortcutRecorderField: View {
     @Binding var combo: HotKeyCombo
 
@@ -33,7 +31,6 @@ struct ShortcutRecorderRepresentable: NSViewRepresentable {
     }
 }
 
-/// AppKit control that captures a key combination when clicked.
 final class ShortcutRecorderView: NSControl {
     var onCombo: ((HotKeyCombo) -> Void)?
     var currentCombo: HotKeyCombo = .none {
@@ -103,20 +100,18 @@ final class ShortcutRecorderView: NSControl {
         let keyCode = event.keyCode
         let modifiers = HotKeyCombo.flags(from: event)
 
-        if keyCode == 53 {  // Escape: cancel recording
+        if keyCode == 53 {
             recording = false
             updateLabel()
             return
         }
-        if keyCode == 51 && modifiers == 0 {  // Delete/Backspace: clear shortcut
+        if keyCode == 51 && modifiers == 0 {
             currentCombo = .none
             onCombo?(.none)
             recording = false
             updateLabel()
             return
         }
-        // Require at least one modifier for single letters/digits to avoid
-        // hijacking plain keys, except for function keys.
         let isFunctionKey = keyCode >= 122 && keyCode <= 140
         if modifiers == 0 && !isFunctionKey {
             NSSound.beep()

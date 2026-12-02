@@ -13,7 +13,6 @@ final class CustomActionTests: XCTestCase {
     }
 
     func testDecodeGNOMEShapedJSONWithDefaults() throws {
-        // enabled omitted → true, limits invalid → 0, unknown mode → transform
         let json = """
         [
           {"id": "a", "name": "Fix it", "prompt": "Fix ${selection}",
@@ -41,8 +40,6 @@ final class CustomActionTests: XCTestCase {
     }
 
     func testDecodeFiltersInvalidActions() {
-        // Missing name, or transform mode with empty prompt, are dropped
-        // (actions.js parity).
         let json = """
         [
           {"id": "1", "name": "  ", "prompt": "x"},
@@ -99,5 +96,15 @@ final class CustomActionTests: XCTestCase {
         let preview = CustomAction.promptPreview(long)
         XCTAssertTrue(preview.hasSuffix("…"))
         XCTAssertLessThan(preview.count, 200)
+    }
+
+    func testCustomActionIconPersistenceAndResolution() {
+        let action = CustomAction(name: "Explain SQL", prompt: "Explain", icon: "cylinder")
+        let decoded = CustomActionStore.decode(CustomActionStore.encode([action]))
+        XCTAssertEqual(decoded.first?.icon, "cylinder")
+        XCTAssertEqual(decoded.first?.resolvedIconName, "cylinder")
+
+        let legacy = CustomAction(name: "Plain", prompt: "Do it")
+        XCTAssertEqual(legacy.resolvedIconName, "sparkles")
     }
 }

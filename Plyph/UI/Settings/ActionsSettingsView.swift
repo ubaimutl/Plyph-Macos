@@ -50,8 +50,8 @@ struct ActionsSettingsView: View {
             VStack(alignment: .leading, spacing: 10) {
                 Picker("Provider override", selection: $settings.promptRunProvider) {
                     Text("Use active provider").tag("")
-                    ForEach(Providers.all, id: \.id) { provider in
-                        Text(provider.name).tag(provider.id.rawValue)
+                    ForEach(settings.allProviderChoices) { choice in
+                        Text(choice.name).tag(choice.id)
                     }
                 }
                 .pickerStyle(.menu)
@@ -65,7 +65,7 @@ struct ActionsSettingsView: View {
 
                 Text("Selected text is sent directly as the user instruction.")
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
 
                 TokenLimitPicker(
                     title: "Input limit",
@@ -75,7 +75,7 @@ struct ActionsSettingsView: View {
                     binding: $settings.promptRunInputLimit)
                 TokenLimitPicker(
                     title: "Output limit",
-                    subtitle: "Auto allows responses up to 2000 tokens.",
+                    subtitle: "Auto uses the provider's default limit; Plyph adds none.",
                     presets: TokenLimitPicker.outputPresets,
                     binding: $settings.promptRunOutputLimit)
             }
@@ -87,13 +87,13 @@ struct ActionsSettingsView: View {
     private var customActionsGroup: some View {
         SettingsSection(
             "Custom actions",
-            subtitle: "Enabled actions appear in menus and can be assigned as Quick Actions."
+            subtitle: "Enabled actions appear in menus and can be pinned to the floating toolbar."
         ) {
             VStack(alignment: .leading, spacing: 8) {
                 if settings.customActions.isEmpty {
                     Text("No custom actions yet.")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                 }
                 ForEach(Array(settings.customActions.enumerated()), id: \.element.id) {
                     index, action in
@@ -113,12 +113,22 @@ struct ActionsSettingsView: View {
                         .labelsHidden()
                         .help("Show in panel menu")
 
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(Color.accentColor.opacity(action.enabled ? 0.13 : 0.06))
+                            Image(systemName: action.resolvedIconName)
+                                .font(.system(size: 13.5, weight: .medium))
+                                .imageScale(.medium)
+                                .foregroundStyle(action.enabled ? Color.accentColor : Color.secondary)
+                        }
+                        .frame(width: 28, height: 28)
+
                         VStack(alignment: .leading, spacing: 2) {
                             Text(action.name)
                                 .font(.headline)
-                            Text(action.summarySubtitle)
+                            Text(action.summarySubtitle(customProviders: settings.customProviders))
                                 .font(.caption)
-                                .foregroundColor(.secondary)
+                                .foregroundStyle(.secondary)
                                 .lineLimit(4)
                         }
                         Spacer()
@@ -157,8 +167,9 @@ struct ActionsSettingsView: View {
                     editingAction = nil
                     showEditor = true
                 } label: {
-                    Label("Add action", systemImage: "plus")
+                    Label("New Custom Action", systemImage: "plus")
                 }
+                .plyphGlassButton(prominent: false)
             }
         }
     }
@@ -189,18 +200,18 @@ struct ActionsSettingsView: View {
                 if catalog.actions.isEmpty {
                     Text("The bundled Action Library could not be loaded.")
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                         .padding(.vertical, 4)
                 } else if displayedCatalogActions.isEmpty {
                     VStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
                             .font(.title2)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                         Text("No Actions Found")
                             .font(.headline)
                         Text("Try another search or category.")
                             .font(.caption)
-                            .foregroundColor(.secondary)
+                            .foregroundStyle(.secondary)
                     }
                     .frame(maxWidth: .infinity, minHeight: 110)
                 } else {
@@ -247,20 +258,26 @@ struct ActionsSettingsView: View {
     private func catalogRow(_ action: CatalogAction) -> some View {
         let installed = catalog.isInstalled(action, in: settings.customActions)
         return HStack(alignment: .center, spacing: 10) {
-            Image(systemName: action.icon)
-                .foregroundColor(.secondary)
-                .frame(width: 20)
+            ZStack {
+                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                    .fill(Color.accentColor.opacity(0.13))
+                Image(systemName: action.icon)
+                    .font(.system(size: 13.5, weight: .medium))
+                    .imageScale(.medium)
+                    .foregroundStyle(Color.accentColor)
+            }
+            .frame(width: 28, height: 28)
 
             VStack(alignment: .leading, spacing: 2) {
                 Text(action.name)
                     .fontWeight(.medium)
                 Text(action.description)
                     .font(.caption)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
                     .lineLimit(2)
                 Text(action.category.rawValue)
                     .font(.caption2)
-                    .foregroundColor(.secondary)
+                    .foregroundStyle(.secondary)
             }
 
             Spacer(minLength: 12)
@@ -268,9 +285,10 @@ struct ActionsSettingsView: View {
             Button(installed ? "Added" : "Add") {
                 catalog.install(actionID: action.id, in: settings)
             }
+            .plyphGlassButton(prominent: !installed)
             .controlSize(.small)
             .disabled(installed)
-            .frame(width: 62)
+            .frame(width: 68)
         }
         .padding(.vertical, 7)
     }

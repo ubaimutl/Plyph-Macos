@@ -1,9 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// Hosts the SwiftUI settings interface in a regular window. Plyph is
-/// normally a menu-bar utility, so opening a regular window temporarily shows
-/// the app in the Dock and closing the last regular window hides it again.
 @MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = SettingsWindowController()
@@ -11,13 +8,11 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
 
     func show() {
-        // A real app window should behave like a normal macOS application:
-        // show Plyph in the Dock while the window is open.
         NSApp.setActivationPolicy(.regular)
 
         if window == nil {
             let window = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 940, height: 650),
+                contentRect: NSRect(x: 0, y: 0, width: 960, height: 680),
                 styleMask: [.titled, .closable, .miniaturizable, .resizable,
                             .unifiedTitleAndToolbar, .fullSizeContentView],
                 backing: .buffered, defer: false)
@@ -26,7 +21,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
             window.titleVisibility = .hidden
             window.titlebarAppearsTransparent = true
             window.toolbarStyle = .unified
-            window.minSize = NSSize(width: 780, height: 540)
+            window.minSize = NSSize(width: 800, height: 560)
             window.isReleasedWhenClosed = false
             window.delegate = self
             let restoredFrame = window.setFrameUsingName("PlyphSettingsWindow")
@@ -38,20 +33,18 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         }
 
         guard let window else { return }
+        SettingsStore.shared.applyAppAppearance()
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
 
     func windowWillClose(_ notification: Notification) {
-        // Wait until AppKit has actually hidden the closing window before
-        // deciding whether any other normal Plyph window still exists.
         DispatchQueue.main.async {
             let hasVisibleRegularWindow = NSApp.windows.contains { candidate in
                 candidate.isVisible
                     && !(candidate is NSPanel)
                     && candidate.styleMask.contains(.titled)
             }
-
             if !hasVisibleRegularWindow {
                 NSApp.setActivationPolicy(.accessory)
             }
@@ -61,12 +54,12 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
 private enum SettingsDestination: String, CaseIterable, Hashable, Identifiable {
     case general
+    case toolbar
     case providers
     case shortcuts
-    case quickActions
     case myActions
     case library
-    case prompts
+    case personalization
     case applications
 
     var id: String { rawValue }
@@ -74,63 +67,95 @@ private enum SettingsDestination: String, CaseIterable, Hashable, Identifiable {
     var title: String {
         switch self {
         case .general: return "General"
+        case .toolbar: return "Toolbar"
         case .providers: return "AI Providers"
         case .shortcuts: return "Shortcuts"
-        case .quickActions: return "Quick Actions"
         case .myActions: return "My Actions"
         case .library: return "Action Library"
-        case .prompts: return "Prompts"
+        case .personalization: return "Personalization"
         case .applications: return "Applications"
         }
     }
 
     var icon: String {
         switch self {
-        case .general: return "gearshape"
-        case .providers: return "cpu"
+        case .general: return "gearshape.fill"
+        case .toolbar: return "menubar.dock.rectangle"
+        case .providers: return "cpu.fill"
         case .shortcuts: return "command"
-        case .quickActions: return "bolt"
         case .myActions: return "slider.horizontal.3"
-        case .library: return "square.grid.2x2"
-        case .prompts: return "text.quote"
-        case .applications: return "app.badge"
+        case .library: return "square.grid.2x2.fill"
+        case .personalization: return "person.text.rectangle.fill"
+        case .applications: return "app.badge.fill"
+        }
+    }
+
+    var badgeColor: Color {
+        switch self {
+        case .general: return .gray
+        case .toolbar: return .blue
+        case .providers: return .purple
+        case .shortcuts: return .orange
+        case .myActions: return .indigo
+        case .library: return .teal
+        case .personalization: return .pink
+        case .applications: return .green
         }
     }
 }
 
 struct SettingsRootView: View {
+    @EnvironmentObject private var settings: SettingsStore
     @State private var selection: SettingsDestination? = .general
 
     var body: some View {
         NavigationSplitView {
             List(selection: $selection) {
-                Section("Settings") {
+                HStack(spacing: 10) {
+                    PlyphMarkView(size: 20, useAccent: true)
+                    VStack(alignment: .leading, spacing: 1) {
+                        Text("Plyph")
+                            .font(.system(size: 14, weight: .bold))
+                        Text(Providers.formatProviderBadge(settings: settings))
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .padding(.vertical, 6)
+                .listRowSeparator(.hidden)
+
+                Section("Workspace") {
                     destinationRow(.general)
+                    destinationRow(.toolbar)
                     destinationRow(.providers)
                     destinationRow(.shortcuts)
                 }
                 Section("Actions") {
-                    destinationRow(.quickActions)
                     destinationRow(.myActions)
                     destinationRow(.library)
                 }
-                Section("Configuration") {
-                    destinationRow(.prompts)
+                Section("Intelligence") {
+                    destinationRow(.personalization)
                     destinationRow(.applications)
                 }
             }
             .listStyle(.sidebar)
-            .navigationSplitViewColumnWidth(min: 180, ideal: 205, max: 240)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 224, max: 256)
         } detail: {
             detailView
         }
         .navigationSplitViewStyle(.balanced)
-        .frame(minWidth: 780, minHeight: 540)
+        .frame(minWidth: 800, minHeight: 560)
     }
 
     private func destinationRow(_ destination: SettingsDestination) -> some View {
-        Label(destination.title, systemImage: destination.icon)
-            .tag(destination)
+        HStack(spacing: 9) {
+            PlyphIconBadge(systemName: destination.icon, color: destination.badgeColor, size: 22)
+            Text(destination.title)
+                .font(.system(size: 13))
+        }
+        .tag(destination)
     }
 
     @ViewBuilder
@@ -138,17 +163,17 @@ struct SettingsRootView: View {
         switch selection ?? .general {
         case .general:
             GeneralSettingsView()
+        case .toolbar:
+            QuickActionsSettingsView()
         case .providers:
             ProviderSettingsView()
         case .shortcuts:
             ShortcutSettingsView()
-        case .quickActions:
-            QuickActionsSettingsView()
         case .myActions:
             ActionsSettingsView(page: .myActions)
         case .library:
             ActionsSettingsView(page: .library)
-        case .prompts:
+        case .personalization:
             PromptsSettingsView()
         case .applications:
             ApplicationsSettingsView()

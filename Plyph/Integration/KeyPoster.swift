@@ -5,9 +5,6 @@ import CoreGraphics
 import Darwin
 import Foundation
 
-/// Lightweight persistent diagnostics for replacement/capture problems.
-/// The log intentionally records metadata (apps, AX roles, result codes and
-/// text lengths) rather than the user's actual selected/generated text.
 enum PlyphDebug {
     private static let queue = DispatchQueue(label: "com.ubaimutl.Plyph.debug-log")
 
@@ -93,10 +90,7 @@ enum PlyphDebug {
     }
 }
 
-/// Posts keyboard events to the system (Cmd+C / Cmd+V / Cmd+Z) and waits for
-/// the user to release modifier keys before doing so.
 enum KeyPoster {
-    /// Whether any of the user-facing modifiers is currently held down.
     static func modifiersHeld() -> Bool {
         if Thread.isMainThread {
             return held(NSEvent.modifierFlags)
@@ -150,9 +144,6 @@ enum KeyPoster {
         return postCommandKey(key: UInt16(kVK_ANSI_V), debugSession: debugSession)
     }
 
-    /// Forces a normal System Events Cmd+V regardless of the target bundle.
-    /// This is used for browser/web-content editors because several browser AX
-    /// bridges report successful direct text writes without changing the DOM.
     @discardableResult
     static func postPasteUsingSystemEvents(debugSession: String? = nil) -> Bool {
         PlyphDebug.log(

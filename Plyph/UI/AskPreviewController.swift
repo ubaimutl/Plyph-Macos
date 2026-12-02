@@ -1,8 +1,5 @@
 import AppKit
 
-/// A temporary conversation-style result window used only by the built-in
-/// Ask action. The selected text remains the fixed context while follow-up
-/// instructions refine the answer that can ultimately be inserted.
 @MainActor
 final class AskPreviewController: NSObject, NSWindowDelegate, NSTextViewDelegate {
     private var panel: AskPreviewPanel?

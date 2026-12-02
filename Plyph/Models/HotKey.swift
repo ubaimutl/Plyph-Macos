@@ -2,14 +2,9 @@ import AppKit
 import Carbon.HIToolbox
 import Foundation
 
-/// A keyboard shortcut combination, stored as JSON in the shortcuts settings
-/// (`correct-shortcut`, `rewrite-shortcut`, `actions-shortcut`).
-/// `keyCode` is a Carbon virtual keycode; `modifiers` uses
-/// `NSEvent.ModifierFlags.rawValue` bits.
 struct HotKeyCombo: Codable, Equatable {
     var keyCode: UInt16
     var modifiers: UInt
-    /// Human-readable key name captured when the shortcut was recorded.
     var keySymbol: String
 
     init(keyCode: UInt16 = 0, modifiers: UInt = 0, keySymbol: String = "") {
@@ -40,7 +35,6 @@ struct HotKeyCombo: Codable, Equatable {
         keySymbol = try container.decodeIfPresent(String.self, forKey: .keySymbol) ?? ""
     }
 
-    /// Carbon modifier mask for `RegisterEventHotKey`.
     var carbonModifiers: UInt32 {
         var mask: UInt32 = 0
         if modifiers & UInt(HotKeyCombo.controlFlag) != 0 { mask |= UInt32(controlKey) }
@@ -55,7 +49,6 @@ struct HotKeyCombo: Codable, Equatable {
     static let optionFlag = 1 << 2
     static let commandFlag = 1 << 3
 
-    /// Converts `NSEvent.ModifierFlags` (minus irrelevant bits) into our own bits.
     static func flags(from event: NSEvent) -> UInt {
         let flags = event.modifierFlags
         var mask: UInt = 0
@@ -66,7 +59,6 @@ struct HotKeyCombo: Codable, Equatable {
         return mask
     }
 
-    /// Symbol-only representation, e.g. "⌘⇧C".
     var displayString: String {
         guard !isEmpty else { return "" }
         var text = ""
@@ -83,10 +75,8 @@ struct HotKeyCombo: Codable, Equatable {
         return text
     }
 
-    /// A usable default description when nothing is set.
     var displayOrEmpty: String { isEmpty ? "" : displayString }
 
-    /// JSON representation used in UserDefaults; empty string means "not set".
     var jsonString: String {
         guard !isEmpty else { return "" }
         guard let data = try? JSONEncoder().encode(self) else { return "" }
@@ -101,7 +91,6 @@ struct HotKeyCombo: Codable, Equatable {
         return combo
     }
 
-    /// Maps common Carbon virtual keycodes to display symbols.
     static func symbol(for keyCode: UInt16, characters: String?) -> String {
         if let characters, characters.count == 1 {
             let upper = characters.uppercased()

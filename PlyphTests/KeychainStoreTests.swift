@@ -21,7 +21,6 @@ final class KeychainStoreTests: XCTestCase {
             try KeychainStore.delete(provider: provider)
             XCTAssertEqual(try KeychainStore.read(provider: provider), "")
         } catch let error as KeychainStore.KeychainError {
-            // Skip when the environment has no usable keychain (e.g. restricted CI).
             if case .unavailable(let status) = error, status == -34018 {
                 throw XCTSkip("Keychain unavailable in this environment")
             }
@@ -33,7 +32,6 @@ final class KeychainStoreTests: XCTestCase {
         do {
             try KeychainStore.write("some-key", provider: provider)
             XCTAssertNotEqual(try KeychainStore.read(provider: provider), "")
-            // Writing an empty value deletes the item (GNOME parity).
             try KeychainStore.write("   ", provider: provider)
             XCTAssertEqual(try KeychainStore.read(provider: provider), "")
         } catch let error as KeychainStore.KeychainError {

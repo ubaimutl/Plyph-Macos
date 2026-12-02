@@ -2,15 +2,12 @@ import AppKit
 import ApplicationServices
 import Foundation
 
-/// The outcome of a selection read.
 struct Selection {
     let text: String
     let clipboardSnapshot: ClipboardSnapshot?
     let focusedElement: AXUIElement?
 }
 
-/// Reads the user's currently selected text from the application that owned the
-/// selection when the action was invoked.
 enum SelectionReader {
     static func read(
         settings: SettingsStore, frontApp: NSRunningApplication?
@@ -28,11 +25,11 @@ enum SelectionReader {
         return try await readViaExplicitCopy(settings: settings, frontApp: frontApp)
     }
 
-    /// Simulated Cmd+C capture with target-app activation, clipboard
-    /// preservation and pasteboard change detection.
     static func readViaExplicitCopy(
         settings: SettingsStore,
-        frontApp: NSRunningApplication?
+        frontApp: NSRunningApplication?,
+        allowClipboardFallback: Bool = true,
+        timeout: TimeInterval = 2.0
     ) async throws -> Selection {
         guard await KeyPoster.waitModifiersReleased() else {
             throw PromptError.releaseShortcutKeys
@@ -41,10 +38,6 @@ enum SelectionReader {
         if let frontApp {
             frontApp.activate(options: [.activateIgnoringOtherApps])
             await waitForApp(frontApp, timeout: 1.5)
-            // Wait until the target app (including its sandboxed content process
-            // — e.g. Safari's WebContent or Chrome's renderer) has actually
-            // restored its first responder. A fixed sleep fails on slower
-            // machines or complex pages; AX polling returns as early as possible.
             await AXElement.waitFocusRestored(in: frontApp, timeout: 1.0)
         } else {
             try? await Task.sleep(nanoseconds: 60_000_000)
@@ -55,14 +48,9 @@ enum SelectionReader {
         ClipboardStore.clear()
         let clearedCount = ClipboardStore.changeCount
 
-        // Use the normal HID event path after reactivating the target app. In
-        // Safari/Chrome, webpage editors live in separate content processes, so
-        // posting Cmd+C only to the browser's main PID misses the actual editor.
         KeyPoster.postCopy()
 
-        // Allow up to 2 s for the content process to respond; complex pages and
-        // Electron apps can be slower than native fields.
-        let deadline = Date().addingTimeInterval(2.0)
+        let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
             try? await Task.sleep(nanoseconds: 30_000_000)
             if ClipboardStore.changeCount != clearedCount {
@@ -79,7 +67,7 @@ enum SelectionReader {
 
         ClipboardStore.restore(previous)
 
-        if settings.clipboardFallback,
+        if allowClipboardFallback && settings.clipboardFallback,
             let text = previous?.string,
             !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         {

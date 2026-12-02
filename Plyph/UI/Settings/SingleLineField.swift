@@ -1,9 +1,6 @@
 import AppKit
 import SwiftUI
 
-/// A native one-line field that clips long values instead of turning into a
-/// scrolling editor. Used for endpoints and credentials, where line breaks are
-/// never valid input.
 struct SingleLineField: NSViewRepresentable {
     let placeholder: String
     @Binding var text: String

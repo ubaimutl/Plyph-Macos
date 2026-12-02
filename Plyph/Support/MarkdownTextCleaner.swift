@@ -1,7 +1,5 @@
 import Foundation
 
-/// Converts common Markdown output into readable plain text without changing
-/// the model response until the user explicitly requests it in the preview.
 enum MarkdownTextCleaner {
     static func plainText(from markdown: String) -> String {
         let normalized = markdown
@@ -22,8 +20,6 @@ enum MarkdownTextCleaner {
                     return nil
                 }
 
-                // Remove horizontal rules and table separator rows, which carry
-                // formatting rather than useful content in plain text.
                 if !insideFence
                     && (line.range(
                         of: #"^\s{0,3}((\*\s*){3,}|(-\s*){3,}|(_\s*){3,})\s*$"#,

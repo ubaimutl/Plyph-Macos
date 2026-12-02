@@ -26,7 +26,6 @@ final class ModelCatalogTests: XCTestCase {
         ModelCatalog.cacheModels(models, provider: "groq", defaults: defaults)
         XCTAssertEqual(
             ModelCatalog.cachedModels(provider: "groq", defaults: defaults), models)
-        // Other providers are untouched.
         XCTAssertTrue(ModelCatalog.cachedModels(provider: "openai", defaults: defaults).isEmpty)
     }
 
@@ -44,7 +43,6 @@ final class ModelCatalogTests: XCTestCase {
     }
 
     func testProviderRegistryParity() {
-        // The 8 GNOME providers must exist with their default models.
         let expected: [(String, String, String)] = [
             ("ollama", "Ollama (local)", "qwen3:4b"),
             ("groq", "Groq", "openai/gpt-oss-20b"),
